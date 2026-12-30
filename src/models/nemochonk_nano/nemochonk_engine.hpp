@@ -28,6 +28,7 @@
 #include <utility>
 #include <vector>
 
+#include "src/models/nemochonk_nano/engram_graft.hpp"
 #include "src/models/nemochonk_nano/hip/nemochonk_draft_head.hpp"
 #include "src/models/nemochonk_nano/hip/nemochonk_head_screen.hpp"
 #include "src/models/nemochonk_nano/hip/nemochonk_kernels.hpp"
@@ -412,6 +413,19 @@ public:
   [[nodiscard]] const expert_stream::ResidencyDecision& streaming_decision()
       const {
     return streaming_decision_;
+  }
+  /// Optional Apache-2.0 Layer-1 Sparse Engram Graft V3 sidecar.
+  [[nodiscard]] EngramGraft* engram() const noexcept { return engram_.get(); }
+  void SetTokenBytesFn(TokenBytesFn fn) { tok_bytes_fn_ = std::move(fn); }
+  void SetImageTokenId(std::int32_t id) noexcept { img_token_id_ = id; }
+  void ClearEngramCallbacks() {
+    if (engram_)
+      engram_->CancelLookahead();
+    tok_bytes_fn_ = {};
+    img_token_id_ = -1;
+  }
+  void SetPrefillLookahead(std::span<const std::int32_t> tokens) {
+    prefill_lookahead_.assign(tokens.begin(), tokens.end());
   }
 
   /// The state one session holds, as declared to the core.
@@ -997,6 +1011,11 @@ private:
   int verify_tree_mode_{0};
   std::int32_t verify_row3_token_{0};
   const Session* verify_session_{nullptr};
+  std::unique_ptr<EngramGraft> engram_;
+  TokenBytesFn tok_bytes_fn_;
+  std::int32_t img_token_id_{-1};
+  std::vector<std::int32_t> prefill_lookahead_;
+  std::span<const std::int32_t> active_lookahead_;
 };
 
 }  // namespace gufo::models::nemochonk

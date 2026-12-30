@@ -2,6 +2,10 @@
   "root": "src/models/nemochonk_nano",
   "counted_by": "Engine::TakeBuffers",
   "allowed": {
+    "engram_graft.cpp": {
+      "DevAlloc": [1, "optional opt-in Engram L1 sidecar adapter weights and per-chunk scratch, only allocated when GUFO_ENGRAM_ADAPTER is set"],
+      "HostAlloc": [1, "optional opt-in Engram L1 sidecar pinned H2D staging buffers, only allocated when GUFO_ENGRAM_ADAPTER is set"]
+    },
     "hip/nemochonk_head_screen.hip": {
       "BuildScreen": [1, "freed before the function returns"]
     },

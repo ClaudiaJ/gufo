@@ -398,6 +398,18 @@ public:
         vision_(std::move(vision)) {
     if (access_->engine->has_mtp())
       spec_ = std::make_unique<NemoChonkVerifyShared>(*access_->engine, *tok_);
+    // Capture a shared_ptr to the immutable tokenizer so background Engram
+    // worker / lookahead jobs can never dereference a destroyed
+    // NemoChonkRunner.
+    std::shared_ptr<const nt::Tokenizer> tok_ref = tok_;
+    access_->engine->SetTokenBytesFn(
+        [tok = std::move(tok_ref)](std::int32_t id) -> std::string_view {
+          if (id < 0 || static_cast<std::size_t>(id) >= tok->VocabSize())
+            return {};
+          return tok->TokenBytes(static_cast<nt::TokenId>(id));
+        });
+    if (const auto img = tok_->FindSpecial(nt::control::kImg))
+      access_->engine->SetImageTokenId(static_cast<std::int32_t>(*img));
     picker_ = std::make_unique<CoupledPicker>();
     if (vision_) {
       vision_identity_ = "nemochonk-vision-v2:" + vision_->identity();
@@ -414,6 +426,8 @@ public:
     }
   }
   ~NemoChonkRunner() override {
+    if (access_ && access_->engine)
+      access_->engine->ClearEngramCallbacks();
     if (vision_stream_ != nullptr)
       (void)hipStreamDestroy(vision_stream_);
   }
@@ -1303,6 +1317,30 @@ private:
                              st.cancelled};
     const PrefillYield* y =
         yield.groups >= 2 || yield.cancelled ? &yield : nullptr;
+    // Feed next chunk tokens for Engram RowCache lookahead warmup overlapped
+    // with Layers 1..N (no-op when Engram is inactive).
+    const bool engram_active = access_->engine->engram() != nullptr &&
+                               access_->engine->engram()->IsActive();
+    struct ClearLookahead {
+      Engine* e;
+      ~ClearLookahead() {
+        if (e)
+          e->SetPrefillLookahead({});
+      }
+    } clear_lookahead{engram_active ? access_->engine.get() : nullptr};
+    if (engram_active) {
+      const auto next_rest = offset + n == prompt.size()
+                                 ? state.prefill_lookahead()
+                                 : prompt.subspan(offset + n);
+      const std::size_t la_count =
+          std::min<std::size_t>(next_rest.size(), Engine::kNarrowPassRows);
+      if (la_count > 0) {
+        std::vector<std::int32_t> la_ids(
+            next_rest.begin(),
+            next_rest.begin() + static_cast<std::ptrdiff_t>(la_count));
+        access_->engine->SetPrefillLookahead(la_ids);
+      }
+    }
     try {
       if (boundaries.empty())
         access_->engine->Prefill(session, ids, last, y);
@@ -1674,7 +1712,11 @@ cache::Identity BuildIdentity(const g::TextRunnerOptions& options,
      << '\n'
      // Streamed blocks run unfolded experts: their states differ.
      << (engine.expert_store() ? "routed_experts=streamed\n" : "")
-     << "speculative=" << speculative << "\nadapters=none\n";
+     << "speculative=" << speculative
+     << (engine.engram() && engine.engram()->IsActive()
+             ? "\nengram_graft=" + engine.engram()->CacheKeyDigest()
+             : std::string())
+     << "\nadapters=none\n";
   const auto text = id.str();
   return {text.begin(), text.end()};
 }

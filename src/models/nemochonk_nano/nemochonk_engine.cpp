@@ -627,6 +627,7 @@ struct Engine::Scratch {
   RowRange final_rows[kMaxPassCheckpoints + 1]{};
   int final_ranges{-1};
   bool hc_read_ready{false};  // the previous block made this block's reads
+  bool hc_xa_f16{false};      // format of sc.xa when hc_read_ready is true
   // rlogits, ids, wts and lat outside the mixer's buffers (decode and
   // verification), and the block's routed experts queued on side_
   // (QueueExperts).
@@ -1189,6 +1190,12 @@ std::unique_ptr<Engine> Engine::Load(
     Check(hipMemsetAsync(e->down_done_, 0, sizeof(unsigned), e->stream_),
           "down block count");
     Check(hipStreamSynchronize(e->stream_), "GDP decode counters");
+    {
+      std::string eerr;
+      e->engram_ = EngramGraft::CreateFromEnv(e->stream_, &eerr);
+      if (!eerr.empty())
+        throw std::runtime_error("nemochonk: engram graft: " + eerr);
+    }
     return e;
   } catch (const std::exception& ex) {
     if (error != nullptr)
@@ -2669,6 +2676,7 @@ void Engine::Block(Session& s, Scratch& sc, int il, int rows,
                  moe ? b.hc_moe_read : nullptr, b.pre_exp_norm, sc.xs, eps,
                  kLdE, xa_f16(il));
   sc.hc_read_ready = false;
+  sc.hc_xa_f16 = false;
   // The routed experts read xs, made with the block's reads, not the mixer's
   // output: they run on side_ beside the mixer and the shared expert (MoeFfn
   // joins them).
@@ -2691,10 +2699,12 @@ void Engine::Block(Session& s, Scratch& sc, int il, int rows,
     }
     const DeviceBlock& nb = blocks_[il + 1];
     const bool nmoe = nb.kind.ffn == Ffn::kMoe;
+    const bool next_xa_f16 = xa_f16(il + 1);
     hipk::HcWriteRead(st, sc.streams, rows, mix, w, sc.upd, nb.hc_attn_read,
                       nb.attn_norm, sc.xa, nmoe ? nb.hc_moe_read : nullptr,
-                      nb.pre_exp_norm, sc.xs, eps, kLdE, kLdU, xa_f16(il + 1));
+                      nb.pre_exp_norm, sc.xs, eps, kLdE, kLdU, next_xa_f16);
     sc.hc_read_ready = true;
+    sc.hc_xa_f16 = next_xa_f16;
   };
   // Shortcut MoE: the router reads the streams the mixer reads, not its
   // output, so a streamed block routes first and its experts are read from
@@ -2994,14 +3004,16 @@ void Engine::Block(Session& s, Scratch& sc, int il, int rows,
   }
   const DeviceBlock& nb = blocks_[il + 1];
   const bool nmoe = nb.kind.ffn == Ffn::kMoe;
+  const bool next_xa_f16 = xa_f16(il + 1);
   hipk::HcWrite2Read(st, sc.streams, rows, b.hc_attn_mix, b.hc_attn_write,
                      sc.upd2, b.hc_ffn_mix, b.hc_ffn_write, sc.upd,
                      nb.hc_attn_read, nb.attn_norm, sc.xa,
                      nmoe ? nb.hc_moe_read : nullptr, nb.pre_exp_norm, sc.xs,
-                     eps, kLdE, kLdU, xa_f16(il + 1), sc.upd_add);
+                     eps, kLdE, kLdU, next_xa_f16, sc.upd_add);
   sc.upd_add = nullptr;
   std::swap(sc.upd, sc.upd2);
   sc.hc_read_ready = true;
+  sc.hc_xa_f16 = next_xa_f16;
 }
 
 void Engine::FinalRows(Scratch& sc, int rows, int logit_rows,
@@ -3185,6 +3197,18 @@ void Engine::Pass(Session& s, Scratch& sc, const std::int32_t* tokens_host,
   if (sc.prefill || sc.captures > 0)
     s.SettleRollback(false);
   sc.replay[0] = TakeReplay(s);
+  EngramGraft::Pending engram_pending;
+  if (engram_ && engram_->IsActive() && tok_bytes_fn_) {
+    std::vector<std::pair<std::size_t, std::size_t>> skip_ranges;
+    if (!s.input_rows_.empty()) {
+      skip_ranges.reserve(s.input_rows_.size());
+      for (const Session::InputRows& in : s.input_rows_)
+        skip_ranges.emplace_back(in.first, in.first + in.count);
+    }
+    engram_pending =
+        engram_->BeginAsync(s.history(), pos0, rows, tok_bytes_fn_,
+                            sc.tree_mode, skip_ranges, img_token_id_);
+  }
   hipk::EmbedQ8(stream_, token_embd_, sc.tokens, rows, sc.streams);
   if (s.lora_ != nullptr) {
     const std::uint32_t embed_site = LoraEmbeddingSite(config_.n_layers);
@@ -3194,6 +3218,7 @@ void Engine::Pass(Session& s, Scratch& sc, const std::int32_t* tokens_host,
   }
   ApplyInputRows(s, sc.streams, 3, pos0, rows);
   sc.hc_read_ready = false;
+  sc.hc_xa_f16 = false;
   sc.routed = false;
   sc.upd_add = nullptr;
   FinalRows(sc, rows, logit_rows, s.lora_.get());
@@ -3203,6 +3228,45 @@ void Engine::Pass(Session& s, Scratch& sc, const std::int32_t* tokens_host,
   const bool cancellable = yield != nullptr && yield->cancelled;
   for (int il = 0; il < n; ++il) {
     Block(s, sc, il, rows, pos0);
+    if (il == 0 && engram_pending.active) {
+      hipk::HcReadRefresh refresh;
+      const hipk::HcReadRefresh* refresh_ptr = nullptr;
+      if (sc.hc_read_ready && n > 1) {
+        const DeviceBlock& nb = blocks_[1];
+        const bool nmoe = nb.kind.ffn == Ffn::kMoe;
+        refresh.hc_attn_read = nb.hc_attn_read;
+        refresh.attn_norm = nb.attn_norm;
+        refresh.xa = sc.xa;
+        refresh.hc_moe_read = nmoe ? nb.hc_moe_read : nullptr;
+        refresh.pre_exp_norm = nb.pre_exp_norm;
+        refresh.xs = sc.xs;
+        refresh.rms_eps = config_.rms_eps;
+        refresh.ldo = kLdE;
+        refresh.xa_f16 = sc.hc_xa_f16;
+        refresh_ptr = &refresh;
+      }
+      if (engram_->ApplyAfterLayer0(stream_, sc.streams, rows, engram_pending,
+                                    refresh_ptr)) {
+        // When Block(0) already ran HcWriteRead, the gate kernel refreshes
+        // sc.xa/sc.xs in-place strictly for active rows (g > 0), keeping
+        // inactive rows (and SHUFFLED_HASH) bit-exact.
+        if (refresh_ptr == nullptr) {
+          sc.hc_read_ready = false;
+          sc.hc_xa_f16 = false;
+        }
+        // Schedule next prefill chunk warmup while GPU runs Layers 1..N.
+        const std::span<const std::int32_t> la =
+            !active_lookahead_.empty()
+                ? active_lookahead_
+                : std::span<const std::int32_t>(prefill_lookahead_);
+        if (!la.empty() && tok_bytes_fn_) {
+          engram_->ScheduleLookahead(s.history(), la, tok_bytes_fn_,
+                                     img_token_id_);
+          if (active_lookahead_.empty())
+            prefill_lookahead_.clear();
+        }
+      }
+    }
     if (cancellable) {
       // Launches stay one block ahead of the device, so a cancellation
       // stops the pass within about two blocks; the arithmetic is unchanged.
@@ -3333,12 +3397,19 @@ void Engine::Prefill(Session& s, std::span<const std::int32_t> tokens,
         wanted = PromptPassRows(wanted);
       const int rows = static_cast<int>(PrefillPassRows(wanted));
       const bool last = done + rows == tokens.size();
+      active_lookahead_ =
+          last ? std::span<const std::int32_t>{}
+               : tokens.subspan(done + rows, std::min<std::size_t>(
+                                                 tokens.size() - (done + rows),
+                                                 kNarrowPassRows));
       Pass(s, PrefillScratch(rows), tokens.data() + done, rows,
            last && logits ? 1 : 0, s.logits_, yield, true);
+      active_lookahead_ = {};
       done += rows;
     }
     FinishPrefill("prefill");
   } catch (...) {
+    active_lookahead_ = {};
     Settle();
     ReleasePrefillScratch();
     throw;
@@ -3517,6 +3588,10 @@ bool Engine::PreparePassRows(std::size_t rows) {
 }
 
 void Engine::ReleasePrefillScratch() noexcept {
+  if (engram_) {
+    engram_->CancelLookahead();
+    engram_->ReleaseWideCap(stream_);
+  }
   if (prefill_arena_ && prefill_arena_->transient_mapped())
     prefill_arena_->ReleaseTransient();
   if (!store_held_)
@@ -3682,6 +3757,23 @@ void Engine::LanesPass(std::span<const Lane> lanes,
     lora_submission.emplace(*lanes[0].s->lora_, stream_);
   }
   try {
+    // Launch Engram lookups for all lanes before EmbedQ8 + Block(0) for
+    // overlap.
+    std::vector<EngramGraft::Pending> lane_engram;
+    if (engram_ && engram_->IsActive() && tok_bytes_fn_) {
+      lane_engram.reserve(lanes.size());
+      for (const Lane& L : lanes) {
+        std::vector<std::pair<std::size_t, std::size_t>> skip_ranges;
+        if (!L.s->input_rows_.empty()) {
+          skip_ranges.reserve(L.s->input_rows_.size());
+          for (const Session::InputRows& in : L.s->input_rows_)
+            skip_ranges.emplace_back(in.first, in.first + in.count);
+        }
+        lane_engram.push_back(engram_->BeginAsync(L.s->history(), L.pos0,
+                                                  L.rows, tok_bytes_fn_, 0,
+                                                  skip_ranges, img_token_id_));
+      }
+    }
     sc.CopyTokens(stream_, tokens.data(), rows);
     hipk::EmbedQ8(stream_, token_embd_, sc.tokens, rows, sc.streams);
     if (const auto* lane_plan = lanes[0].s->lora_.get(); lane_plan) {
@@ -3691,10 +3783,49 @@ void Engine::LanesPass(std::span<const Lane> lanes,
                            C::kStreams * C::kEmbd, C::kStreams, rows, stream_);
     }
     sc.hc_read_ready = false;
+    sc.hc_xa_f16 = false;
     sc.routed = false;
     sc.upd_add = nullptr;
-    for (int il = 0; il < static_cast<int>(blocks_.size()); ++il)
+    for (int il = 0; il < static_cast<int>(blocks_.size()); ++il) {
       Block(*lanes[0].s, sc, il, rows, 0);
+      if (il == 0 && !lane_engram.empty()) {
+        const bool can_refresh = sc.hc_read_ready && blocks_.size() > 1;
+        bool any_mod = false;
+        for (std::size_t li = 0; li < lanes.size(); ++li) {
+          const Lane& L = lanes[li];
+          hipk::HcReadRefresh refresh;
+          const hipk::HcReadRefresh* refresh_ptr = nullptr;
+          if (can_refresh) {
+            const DeviceBlock& nb = blocks_[1];
+            const bool nmoe = nb.kind.ffn == Ffn::kMoe;
+            const std::size_t xa_off = static_cast<std::size_t>(L.row0) * kLdE;
+            refresh.hc_attn_read = nb.hc_attn_read;
+            refresh.attn_norm = nb.attn_norm;
+            refresh.xa =
+                sc.hc_xa_f16
+                    ? reinterpret_cast<float*>(
+                          reinterpret_cast<std::uint16_t*>(sc.xa) + xa_off)
+                    : sc.xa + xa_off;
+            refresh.hc_moe_read = nmoe ? nb.hc_moe_read : nullptr;
+            refresh.pre_exp_norm = nb.pre_exp_norm;
+            refresh.xs = sc.xs + static_cast<std::size_t>(L.row0) * kLdE;
+            refresh.rms_eps = config_.rms_eps;
+            refresh.ldo = kLdE;
+            refresh.xa_f16 = sc.hc_xa_f16;
+            refresh_ptr = &refresh;
+          }
+          any_mod |= engram_->ApplyAfterLayer0(
+              stream_,
+              sc.streams + static_cast<std::size_t>(L.row0) * Config::kStreams *
+                               Config::kEmbd,
+              L.rows, lane_engram[li], refresh_ptr);
+        }
+        if (any_mod && !can_refresh) {
+          sc.hc_read_ready = false;
+          sc.hc_xa_f16 = false;
+        }
+      }
+    }
     hipk::HcRead(stream_, sc.streams, rows, hc_head_read_, output_norm_, sc.xh,
                  nullptr, nullptr, nullptr, config_.rms_eps);
     const HeadCheck check =
