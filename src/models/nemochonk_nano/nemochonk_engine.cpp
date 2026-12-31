@@ -287,18 +287,48 @@ public:
   const float* F32(Tensor t) {
     if (t == nullptr)
       return nullptr;
+    if (t->type == core::GgmlType::kBF16) {
+      const std::size_t n = t->ElementCount();
+      const std::size_t bytes = n * sizeof(float);
+      void* dev = Take(bytes);
+      std::vector<float> tmp(n);
+      const auto* src = static_cast<const std::uint8_t*>(t->data);
+      for (std::size_t i = 0; i < n; ++i) {
+        const std::uint32_t bits =
+            (static_cast<std::uint32_t>(src[2 * i]) << 16) |
+            (static_cast<std::uint32_t>(src[2 * i + 1]) << 24);
+        std::memcpy(&tmp[i], &bits, sizeof(float));
+      }
+      Flush();
+      Check(hipMemcpy(dev, tmp.data(), bytes, hipMemcpyHostToDevice),
+            "BF16->F32 upload");
+      return static_cast<const float*>(dev);
+    }
     void* dev = Take(t->size_bytes);
     Queue(t->data, t->size_bytes, dev);
     return static_cast<const float*>(dev);
   }
-  /// An F32 matrix held as BF16 when every value is a BF16 value (the
-  /// released routers are BF16 widened to F32), otherwise as F32.
+  /// An F32 or BF16 matrix held as BF16 when every value is a BF16 value (the
+  /// released routers are BF16 widened to F32, and some conversions keep BF16
+  /// directly), otherwise as F32.
   hipk::DenseMatrix Dense(Tensor t) {
     hipk::DenseMatrix m;
     m.k = static_cast<int>(t->dimensions[0]);
     m.n = static_cast<int>(t->ElementCount() / t->dimensions[0]);
-    void* dev = Take(t->size_bytes);
+    const std::size_t f32_bytes = t->type == core::GgmlType::kBF16
+                                      ? t->ElementCount() * sizeof(float)
+                                      : t->size_bytes;
+    void* dev = Take(f32_bytes);
     m.data = dev;
+    if (t->type == core::GgmlType::kBF16) {
+      Flush();
+      Queue(t->data, t->size_bytes, dev);
+      Flush();
+      m.bf16 = true;
+      Check(hipMemsetAsync(flag_, 0, sizeof(int), s_), "flag");
+      Pack12(m, static_cast<std::uint8_t*>(dev), f32_bytes);
+      return m;
+    }
     const std::size_t n = t->ElementCount();
     Flush();
     void* raw = staging_;
@@ -319,7 +349,7 @@ public:
       m.bf16 = false;
     } else {
       m.bf16 = true;
-      Pack12(m, static_cast<std::uint8_t*>(dev), t->size_bytes);
+      Pack12(m, static_cast<std::uint8_t*>(dev), f32_bytes);
     }
     Check(hipStreamSynchronize(s_), "router copy");
     return m;
@@ -417,8 +447,14 @@ private:
   std::vector<std::function<void()>> pending_;
 };
 
+/// Arena bytes reserved for an F32 or BF16-as-F32 tensor: F32 vectors widen
+/// BF16 to F32, and Dense() keeps BF16 in the lower half plus Pack12 in the
+/// upper half of that F32 room.
 std::size_t Bytes(Tensor t) {
-  return t == nullptr ? 0 : t->size_bytes;
+  if (t == nullptr)
+    return 0;
+  return t->type == core::GgmlType::kBF16 ? t->ElementCount() * sizeof(float)
+                                          : t->size_bytes;
 }
 
 /// Plans (`plan` true) or uploads one block. With `stream_experts` the

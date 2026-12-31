@@ -177,6 +177,85 @@ void TestMtpConfig() {
   CHECK(!CheckMtpConfig(*trunk, c, &err));
 }
 
+void TestBf16Binding() {
+  constexpr std::uint32_t kF16 = 1;
+  constexpr std::uint32_t kQ8 = 8;
+  constexpr std::uint32_t kBF16 = 30;
+  const auto q8_bytes = [](std::uint64_t elems) { return elems / 32 * 34; };
+  const auto bf16_bytes = [](std::uint64_t elems) { return elems * 2; };
+
+  const auto trunk_image = BuildGguf(ValidMeta(), {});
+  const auto trunk = Open(trunk_image);
+  Config c;
+  std::string err;
+  CHECK(ReadConfig(*trunk, &c, &err));
+
+  // BF16 is accepted for F32-typed norms/matrices (including indexer.proj),
+  // advancing cleanly past all of them to the next missing tensor (ffn_norm).
+  {
+    std::vector<TensorSpec> ts = {
+        {"blk.40.nextn.eh_proj.weight", {6144, 3072}, kQ8,
+         q8_bytes(6144ULL * 3072)},
+        {"blk.40.nextn.enorm.weight", {3072}, kBF16, bf16_bytes(3072)},
+        {"blk.40.nextn.hnorm.weight", {3072}, kBF16, bf16_bytes(3072)},
+        {"blk.40.nextn.shared_head_norm.weight", {3072}, kBF16,
+         bf16_bytes(3072)},
+        {"blk.40.attn_norm.weight", {3072}, kBF16, bf16_bytes(3072)},
+        {"blk.40.attn_q.weight", {3072, 4096}, kQ8, q8_bytes(3072ULL * 4096)},
+        {"blk.40.attn_k.weight", {3072, 256}, kQ8, q8_bytes(3072ULL * 256)},
+        {"blk.40.attn_v.weight", {3072, 256}, kQ8, q8_bytes(3072ULL * 256)},
+        {"blk.40.attn_output.weight", {4096, 3072}, kQ8,
+         q8_bytes(4096ULL * 3072)},
+        {"blk.40.indexer.attn_k.weight", {3072, 128}, kQ8,
+         q8_bytes(3072ULL * 128)},
+        {"blk.40.indexer.attn_q_b.weight", {3072, 512}, kQ8,
+         q8_bytes(3072ULL * 512)},
+        {"blk.40.indexer.k_norm.weight", {128}, kBF16, bf16_bytes(128)},
+        {"blk.40.indexer.k_norm.bias", {128}, kBF16, bf16_bytes(128)},
+        {"blk.40.indexer.q_norm.weight", {3072}, kBF16, bf16_bytes(3072)},
+        {"blk.40.indexer.q_norm.bias", {3072}, kBF16, bf16_bytes(3072)},
+        {"blk.40.indexer.proj.weight", {3072, 4}, kBF16,
+         bf16_bytes(3072ULL * 4)},
+    };
+    const auto img = BuildGguf(ValidMeta(1), ts);
+    const auto mtp = Open(img);
+    CHECK(mtp != nullptr);
+    std::string why;
+    CHECK(!MtpWeights::Bind(*mtp, c, &why).has_value());
+    CHECK(why.find("missing tensor blk.40.ffn_norm.weight") !=
+          std::string::npos);
+  }
+
+  // F16 is still refused for F32-typed tensors.
+  {
+    std::vector<TensorSpec> ts = {
+        {"blk.40.nextn.eh_proj.weight", {6144, 3072}, kQ8,
+         q8_bytes(6144ULL * 3072)},
+        {"blk.40.nextn.enorm.weight", {3072}, kF16, bf16_bytes(3072)},
+    };
+    const auto img = BuildGguf(ValidMeta(1), ts);
+    const auto mtp = Open(img);
+    CHECK(mtp != nullptr);
+    std::string why;
+    CHECK(!MtpWeights::Bind(*mtp, c, &why).has_value());
+    CHECK(why.find("is F16, expected F32") != std::string::npos);
+  }
+
+  // BF16 is still refused for Q8_0-typed matrices (no silent lossy re-quant).
+  {
+    std::vector<TensorSpec> ts = {
+        {"blk.40.nextn.eh_proj.weight", {6144, 3072}, kBF16,
+         bf16_bytes(6144ULL * 3072)},
+    };
+    const auto img = BuildGguf(ValidMeta(1), ts);
+    const auto mtp = Open(img);
+    CHECK(mtp != nullptr);
+    std::string why;
+    CHECK(!MtpWeights::Bind(*mtp, c, &why).has_value());
+    CHECK(why.find("is BF16, expected Q8_0") != std::string::npos);
+  }
+}
+
 }  // namespace
 
 // Serving sizes a step in two calls: a capture is accepted when it lies inside
@@ -258,6 +337,7 @@ int main() {
   TestValidConfig();
   TestRefusals();
   TestMtpConfig();
+  TestBf16Binding();
   if (g_failures != 0) {
     std::fprintf(stderr, "%d failure(s)\n", g_failures);
     return 1;

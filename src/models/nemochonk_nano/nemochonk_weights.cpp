@@ -30,7 +30,9 @@ public:
         Fail("missing tensor " + name);
       return nullptr;
     }
-    if (t->type != type)
+    const bool bf16_as_f32 =
+        type == GgmlType::kF32 && t->type == GgmlType::kBF16;
+    if (t->type != type && !bf16_as_f32)
       return Fail(name + " is " + std::string(core::ToString(t->type)) +
                   ", expected " + std::string(core::ToString(type)));
     std::vector<std::uint64_t> d(t->dimensions);
@@ -40,6 +42,9 @@ public:
       return Fail(name + " has an unexpected shape");
     if (!t->sized || t->data == nullptr)
       return Fail(name + " has no data");
+    if (bf16_as_f32 &&
+        t->size_bytes < t->ElementCount() * sizeof(std::uint16_t))
+      return Fail(name + " is smaller than its shape");
     return t;
   }
 
