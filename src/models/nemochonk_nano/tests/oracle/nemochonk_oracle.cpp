@@ -101,6 +101,7 @@ int main(int argc, char** argv) {
     }
   }
   std::vector<std::int32_t> ids;
+  std::shared_ptr<const nemochonk::text::Tokenizer> tok;
   if (!ids_in.empty()) {
     std::string raw;
     if (!ReadFile(ids_in, &raw)) {
@@ -111,7 +112,7 @@ int main(int argc, char** argv) {
     std::memcpy(ids.data(), raw.data(), ids.size() * 4);
   } else {
     std::string err, body;
-    const auto tok = nemochonk::text::Tokenizer::CreateFromGguf(model, &err);
+    tok = nemochonk::text::Tokenizer::CreateFromGguf(model, &err);
     if (!tok || !ReadFile(text, &body)) {
       std::fprintf(stderr, "tokenizer/text: %s\n", err.c_str());
       return 1;
@@ -148,6 +149,18 @@ int main(int argc, char** argv) {
   if (!engine) {
     std::fprintf(stderr, "load: %s\n", err.c_str());
     return 1;
+  }
+  if (!tok) {
+    std::string terr;
+    tok = nemochonk::text::Tokenizer::CreateFromGguf(model, &terr);
+  }
+  if (tok) {
+    engine->SetTokenBytesFn(
+        [t = tok](std::int32_t id) -> std::string_view {
+          if (id < 0 || static_cast<std::size_t>(id) >= t->VocabSize())
+            return {};
+          return t->TokenBytes(static_cast<nemochonk::text::TokenId>(id));
+        });
   }
   if (auto* store = engine->expert_store()) {
     if (!gufo::expert_stream::FitAvailable(store, store->AvailableBytes(),
