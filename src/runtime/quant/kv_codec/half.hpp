@@ -13,8 +13,6 @@
 //   - a NaN input becomes a signed quiet NaN;
 //   - a finite input that overflows rounds to infinity;
 //   - binary16 subnormals are produced and consumed exactly.
-//
-// See docs/kv-codec.md for the contract this exists to satisfy.
 #ifndef GUFO_RUNTIME_QUANT_KV_CODEC_HALF_HPP_
 #define GUFO_RUNTIME_QUANT_KV_CODEC_HALF_HPP_
 
@@ -34,7 +32,7 @@ namespace gufo::quant::kv_codec {
     return sign | (fraction == 0 ? 0x7c00 : 0x7e00);
   }
   if (exponent < 102U) {
-    // Below 2^-126, which is far under half the smallest binary16 subnormal.
+    // Below 2^-25 (half the smallest binary16 subnormal, 2^-24).
     return sign;
   }
   if (exponent > 142U) {

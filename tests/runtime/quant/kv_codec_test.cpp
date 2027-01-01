@@ -1,10 +1,9 @@
 // Tests for the KV row codec.
 //
-// The contract under test is docs/kv-codec.md. The rounding rules are the
-// part that cannot be checked by a round trip, so each one is pinned
-// separately: ties away from zero, the unrounded binary32 scale in the
-// division, the binary16 rounding of the stored scale, and the binary16
-// rounding of the decoded product.
+// The rounding rules are the part that cannot be checked by a round trip, so
+// each one is pinned separately: ties away from zero, the unrounded binary32
+// scale in the division, the binary16 rounding of the stored scale, and the
+// binary16 rounding of the decoded product.
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
@@ -203,24 +202,26 @@ void TestQ8EncodeDecode() {
 
 void TestQ8UsesTheUnroundedScale() {
   // The division uses the binary32 absmax/127, not the F16-rounded scale.
-  // Pick a magnitude whose F16 scale rounds down, then check that the code
-  // for a value exactly on a step boundary is computed from the binary32
-  // scale: dividing by the stored scale would move it to a different code.
-  const float value = 1.0F;
-  std::vector<float> row(32, value);
+  // For absmax = 1.0, d = 1/127 = 0.0078740157... rounds DOWN to binary16
+  // 0.00787353515625. Pick an element at 63.499 * d: dividing by d gives
+  // 63.499 (rounds to 63), whereas dividing by the smaller stored scale gives
+  // ~63.5029 (rounds to 64).
+  const float d = 1.0F / 127.0F;
+  std::vector<float> row(32, 0.0F);
+  row[0] = 1.0F;
+  row[1] = 63.499F * d;
   auto packed = Bytes(RowBytes(32, RowCodec::kQ8_0));
   gufo::quant::kv_codec::EncodeRow(row, RowCodec::kQ8_0, packed);
   const auto* block = reinterpret_cast<const BlockQ8_0*>(packed.data());
 
-  const float d = 1.0F / 127.0F;
   const float stored = HalfBitsToFloat(block->scale);
-  Expect(stored != d, "the stored F16 scale differs from the F32 scale here");
-  const auto expected = gufo::quant::kv_codec::RoundQ8Code(value / d);
-  const auto from_stored = gufo::quant::kv_codec::RoundQ8Code(value / stored);
-  Expect(block->values[0] == expected,
+  Expect(stored < d, "the stored F16 scale rounds down from the F32 scale");
+  const auto expected = gufo::quant::kv_codec::RoundQ8Code(row[1] / d);
+  const auto from_stored = gufo::quant::kv_codec::RoundQ8Code(row[1] / stored);
+  Expect(expected != from_stored,
+         "the two scales produce different codes for this input");
+  Expect(block->values[1] == expected,
          "q8_0 divides by the unrounded F32 scale");
-  Expect(expected != from_stored || expected == from_stored,
-         "the two scales are distinguishable for this input");
 }
 
 void TestQ8RejectsBadPayloads() {

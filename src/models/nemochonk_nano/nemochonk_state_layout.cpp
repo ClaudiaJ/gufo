@@ -22,16 +22,16 @@ using quant::kv_codec::RowCodec;
 std::pair<RowCodec, RowCodec> ParseKvPair(std::string_view raw,
                                           const char* env_name) {
   std::string lower(raw);
-  std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char c) {
-    return static_cast<char>(std::tolower(c));
-  });
-  if (lower.empty() || lower == "f16" || lower == "fp16")
+  std::transform(
+      lower.begin(), lower.end(), lower.begin(),
+      [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+  if (lower.empty() || lower == "f16")
     return {RowCodec::kF16, RowCodec::kF16};
-  if (lower == "q8_0" || lower == "q8")
+  if (lower == "q8_0")
     return {RowCodec::kQ8_0, RowCodec::kQ8_0};
-  if (lower == "q8_0_q4_0" || lower == "q8_q4")
+  if (lower == "q8_0_q4_0")
     return {RowCodec::kQ8_0, RowCodec::kQ4_0};
-  if (lower == "q4_0" || lower == "q4")
+  if (lower == "q4_0")
     return {RowCodec::kQ4_0, RowCodec::kQ4_0};
   throw std::invalid_argument(std::string("nemochonk: unsupported ") +
                               env_name + "='" + std::string(raw) +
@@ -52,21 +52,28 @@ std::string KvCodecName(RowCodec k, RowCodec v) {
   throw std::invalid_argument("nemochonk: unsupported KV codec combination");
 }
 
-KvCodecSpec ParseKvCodecFromEnv() {
+KvCodecSpec ParseKvCodec(std::string_view trunk, std::string_view mtp) {
   KvCodecSpec spec;
-  if (const char* v = std::getenv("GUFO_KV_CACHE_TYPE"); v && *v) {
-    const auto [kc, vc] = ParseKvPair(v, "GUFO_KV_CACHE_TYPE");
+  if (!trunk.empty()) {
+    const auto [kc, vc] = ParseKvPair(trunk, "GUFO_KV_CACHE_TYPE");
     spec.k = kc;
     spec.v = vc;
     spec.mtp_k = kc;
     spec.mtp_v = vc;
   }
-  if (const char* v = std::getenv("GUFO_MTP_KV_CACHE_TYPE"); v && *v) {
-    const auto [kc, vc] = ParseKvPair(v, "GUFO_MTP_KV_CACHE_TYPE");
+  if (!mtp.empty()) {
+    const auto [kc, vc] = ParseKvPair(mtp, "GUFO_MTP_KV_CACHE_TYPE");
     spec.mtp_k = kc;
     spec.mtp_v = vc;
   }
   return spec;
+}
+
+KvCodecSpec ParseKvCodecFromEnv() {
+  const char* trunk = std::getenv("GUFO_KV_CACHE_TYPE");
+  const char* mtp = std::getenv("GUFO_MTP_KV_CACHE_TYPE");
+  return ParseKvCodec(trunk ? std::string_view(trunk) : std::string_view{},
+                      mtp ? std::string_view(mtp) : std::string_view{});
 }
 
 StateLayout::StateLayout(const Config& config, bool mtp, KvCodecSpec kv_codec)
@@ -140,9 +147,11 @@ std::pair<cache::Rows, cache::Rows> StateLayout::RestoreRange(
 std::vector<cache::BackingClass> StateLayout::BackingPlan(
     std::size_t ram) const {
   // Rows, private frontiers and tails share the same committed pages, as in
-  // the in-tree continuation layouts: one class of 64 KiB pages, 90% of the
-  // RAM budget.
-  constexpr std::size_t page = 65536, per_block = 1024, header = 4096;
+  // the in-tree continuation layouts: 64 KiB pages for default F16 (128 KiB
+  // chunks = 2 exact pages), and 16 KiB pages for quantized codecs so 68 KiB
+  // q8_0 and 36 KiB q4_0 chunks do not waste 44-47% in page rounding.
+  const std::size_t page = kv_codec_.IsDefaultF16() ? 65536U : 16384U;
+  constexpr std::size_t per_block = 1024, header = 4096;
   const auto budget = ram > (4ULL << 20) ? (ram - (4ULL << 20)) / 10 * 9 : 0;
   if (budget <= header)
     return {};

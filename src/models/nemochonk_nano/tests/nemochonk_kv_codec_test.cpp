@@ -36,7 +36,7 @@ using C = gufo::models::nemochonk::Config;
 using gufo::models::nemochonk::KvCodecName;
 using gufo::models::nemochonk::KvCodecSpec;
 using gufo::models::nemochonk::KvRowBytes;
-using gufo::models::nemochonk::ParseKvCodecFromEnv;
+using gufo::models::nemochonk::ParseKvCodec;
 using gufo::models::nemochonk::StateLayout;
 
 void CheckHip(hipError_t e, const char* what) {
@@ -62,18 +62,17 @@ std::vector<float> CpuAttention(const std::vector<float>& q, int ldq,
   std::vector<float> out(static_cast<std::size_t>(rows) * C::kQ, 0.0F);
   const double scale = 1.0 / 16.0;
   for (int t = 0; t < rows; ++t) {
-    const int n = sel != nullptr ? (*count)[static_cast<std::size_t>(t)]
-                                 : (pos0 + t + 1);
+    const int n =
+        sel != nullptr ? (*count)[static_cast<std::size_t>(t)] : (pos0 + t + 1);
     for (std::uint32_t h = 0; h < C::kHeads; ++h) {
       std::vector<double> scores(static_cast<std::size_t>(n));
       double m = -1e300;
       const float* qh = q.data() + static_cast<std::size_t>(t) * ldq +
                         static_cast<std::size_t>(h) * C::kHeadDim;
       for (int j = 0; j < n; ++j) {
-        const int key =
-            sel != nullptr
-                ? (*sel)[static_cast<std::size_t>(t) * sel_ld + j]
-                : j;
+        const int key = sel != nullptr
+                            ? (*sel)[static_cast<std::size_t>(t) * sel_ld + j]
+                            : j;
         const float* kr =
             k_dec.data() + static_cast<std::size_t>(key) * C::kHeadDim;
         double dot = 0.0;
@@ -96,10 +95,9 @@ std::vector<float> CpuAttention(const std::vector<float>& q, int ldq,
       for (std::uint32_t d = 0; d < C::kHeadDim; ++d) {
         double acc = 0.0;
         for (int j = 0; j < n; ++j) {
-          const int key =
-              sel != nullptr
-                  ? (*sel)[static_cast<std::size_t>(t) * sel_ld + j]
-                  : j;
+          const int key = sel != nullptr
+                              ? (*sel)[static_cast<std::size_t>(t) * sel_ld + j]
+                              : j;
           acc += scores[static_cast<std::size_t>(j)] *
                  static_cast<double>(
                      v_dec[static_cast<std::size_t>(key) * C::kHeadDim + d]);
@@ -157,16 +155,14 @@ void TestCodecPair(kv::RowCodec kc, kv::RowCodec vc) {
   std::vector<float> dec_k(static_cast<std::size_t>(kTotalKeys) * C::kHeadDim);
   std::vector<float> dec_v(static_cast<std::size_t>(kTotalKeys) * C::kHeadDim);
   for (int r = 0; r < kTotalKeys; ++r) {
-    const float* kr = h_proj.data() + static_cast<std::size_t>(r) * kLdProj +
-                      kOffK;
-    const float* vr = h_proj.data() + static_cast<std::size_t>(r) * kLdProj +
-                      kOffV;
-    std::span<std::byte> ko(ref_k_bytes.data() + static_cast<std::size_t>(r) *
-                                                     k_rb,
-                            k_rb);
-    std::span<std::byte> vo(ref_v_bytes.data() + static_cast<std::size_t>(r) *
-                                                     v_rb,
-                            v_rb);
+    const float* kr =
+        h_proj.data() + static_cast<std::size_t>(r) * kLdProj + kOffK;
+    const float* vr =
+        h_proj.data() + static_cast<std::size_t>(r) * kLdProj + kOffV;
+    std::span<std::byte> ko(
+        ref_k_bytes.data() + static_cast<std::size_t>(r) * k_rb, k_rb);
+    std::span<std::byte> vo(
+        ref_v_bytes.data() + static_cast<std::size_t>(r) * v_rb, v_rb);
     kv::EncodeRow({kr, C::kHeadDim}, kc, ko);
     kv::EncodeRow({vr, C::kHeadDim}, vc, vo);
     kv::DecodeRow(ko, kc,
@@ -214,8 +210,8 @@ void TestCodecPair(kv::RowCodec kc, kv::RowCodec vc) {
   CheckHip(hipMemcpy(d_kn_b, zeros.data(), zeros.size() * sizeof(float),
                      hipMemcpyHostToDevice),
            "kn_b");
-  CheckHip(hipMalloc(&d_out, static_cast<std::size_t>(kRows) * C::kQ *
-                                 sizeof(float)),
+  CheckHip(hipMalloc(&d_out,
+                     static_cast<std::size_t>(kRows) * C::kQ * sizeof(float)),
            "d_out");
   CheckHip(hipMalloc(&d_part, static_cast<std::size_t>(32) * kRows * C::kHeads *
                                   (C::kHeadDim + 2) * sizeof(float)),
@@ -235,36 +231,36 @@ void TestCodecPair(kv::RowCodec kc, kv::RowCodec vc) {
   CheckHip(hipStreamSynchronize(nullptr), "sync StoreKvRows");
   std::vector<std::byte> got_k(ref_k_bytes.size());
   std::vector<std::byte> got_v(ref_v_bytes.size());
-  CheckHip(hipMemcpy(got_k.data(), d_k_store, got_k.size(),
-                     hipMemcpyDeviceToHost),
-           "copy got_k");
-  CheckHip(hipMemcpy(got_v.data(), d_v_store, got_v.size(),
-                     hipMemcpyDeviceToHost),
-           "copy got_v");
-  Require(std::memcmp(got_k.data(), ref_k_bytes.data(), ref_k_bytes.size()) ==
-              0,
-          "StoreKvRows K bytes mismatch host EncodeRow");
-  Require(std::memcmp(got_v.data(), ref_v_bytes.data(), ref_v_bytes.size()) ==
-              0,
-          "StoreKvRows V bytes mismatch host EncodeRow");
+  CheckHip(
+      hipMemcpy(got_k.data(), d_k_store, got_k.size(), hipMemcpyDeviceToHost),
+      "copy got_k");
+  CheckHip(
+      hipMemcpy(got_v.data(), d_v_store, got_v.size(), hipMemcpyDeviceToHost),
+      "copy got_v");
+  Require(
+      std::memcmp(got_k.data(), ref_k_bytes.data(), ref_k_bytes.size()) == 0,
+      "StoreKvRows K bytes mismatch host EncodeRow");
+  Require(
+      std::memcmp(got_v.data(), ref_v_bytes.data(), ref_v_bytes.size()) == 0,
+      "StoreKvRows V bytes mismatch host EncodeRow");
 
   // 1b. MqaProjEpilogue byte-for-byte parity vs host EncodeRow.
   hipk::MqaProjEpilogue(nullptr, d_proj, kLdProj, kOffK, kOffV, kOffIdx,
                         d_k_epi, d_v_epi, d_idx, 0, kTotalKeys, d_kn_w, d_kn_b,
                         nullptr, 0, nullptr, nullptr, nullptr, 1e-5F, kc, vc);
   CheckHip(hipStreamSynchronize(nullptr), "sync MqaProjEpilogue");
-  CheckHip(hipMemcpy(got_k.data(), d_k_epi, got_k.size(),
-                     hipMemcpyDeviceToHost),
-           "copy epi_k");
-  CheckHip(hipMemcpy(got_v.data(), d_v_epi, got_v.size(),
-                     hipMemcpyDeviceToHost),
-           "copy epi_v");
-  Require(std::memcmp(got_k.data(), ref_k_bytes.data(), ref_k_bytes.size()) ==
-              0,
-          "MqaProjEpilogue K bytes mismatch host EncodeRow");
-  Require(std::memcmp(got_v.data(), ref_v_bytes.data(), ref_v_bytes.size()) ==
-              0,
-          "MqaProjEpilogue V bytes mismatch host EncodeRow");
+  CheckHip(
+      hipMemcpy(got_k.data(), d_k_epi, got_k.size(), hipMemcpyDeviceToHost),
+      "copy epi_k");
+  CheckHip(
+      hipMemcpy(got_v.data(), d_v_epi, got_v.size(), hipMemcpyDeviceToHost),
+      "copy epi_v");
+  Require(
+      std::memcmp(got_k.data(), ref_k_bytes.data(), ref_k_bytes.size()) == 0,
+      "MqaProjEpilogue K bytes mismatch host EncodeRow");
+  Require(
+      std::memcmp(got_v.data(), ref_v_bytes.data(), ref_v_bytes.size()) == 0,
+      "MqaProjEpilogue V bytes mismatch host EncodeRow");
 
   // 1c. MqaProjEpilogueLanes byte-for-byte parity on last kRows.
   CheckHip(hipMemset(d_k_epi, 0, ref_k_bytes.size()), "zero epi_k");
@@ -277,22 +273,22 @@ void TestCodecPair(kv::RowCodec kc, kv::RowCodec vc) {
       kOffK, kOffV, kOffIdx, cache_lanes, kRows, d_kn_w, d_kn_b, nullptr, 0,
       nullptr, nullptr, nullptr, 1e-5F, kc, vc);
   CheckHip(hipStreamSynchronize(nullptr), "sync MqaProjEpilogueLanes");
-  CheckHip(hipMemcpy(got_k.data(), d_k_epi, got_k.size(),
-                     hipMemcpyDeviceToHost),
-           "copy lanes_k");
-  CheckHip(hipMemcpy(got_v.data(), d_v_epi, got_v.size(),
-                     hipMemcpyDeviceToHost),
-           "copy lanes_v");
-  Require(std::memcmp(got_k.data() + static_cast<std::size_t>(kPos0) * k_rb,
-                      ref_k_bytes.data() +
-                          static_cast<std::size_t>(kPos0) * k_rb,
-                      static_cast<std::size_t>(kRows) * k_rb) == 0,
-          "MqaProjEpilogueLanes K bytes mismatch");
-  Require(std::memcmp(got_v.data() + static_cast<std::size_t>(kPos0) * v_rb,
-                      ref_v_bytes.data() +
-                          static_cast<std::size_t>(kPos0) * v_rb,
-                      static_cast<std::size_t>(kRows) * v_rb) == 0,
-          "MqaProjEpilogueLanes V bytes mismatch");
+  CheckHip(
+      hipMemcpy(got_k.data(), d_k_epi, got_k.size(), hipMemcpyDeviceToHost),
+      "copy lanes_k");
+  CheckHip(
+      hipMemcpy(got_v.data(), d_v_epi, got_v.size(), hipMemcpyDeviceToHost),
+      "copy lanes_v");
+  Require(
+      std::memcmp(got_k.data() + static_cast<std::size_t>(kPos0) * k_rb,
+                  ref_k_bytes.data() + static_cast<std::size_t>(kPos0) * k_rb,
+                  static_cast<std::size_t>(kRows) * k_rb) == 0,
+      "MqaProjEpilogueLanes K bytes mismatch");
+  Require(
+      std::memcmp(got_v.data() + static_cast<std::size_t>(kPos0) * v_rb,
+                  ref_v_bytes.data() + static_cast<std::size_t>(kPos0) * v_rb,
+                  static_cast<std::size_t>(kRows) * v_rb) == 0,
+      "MqaProjEpilogueLanes V bytes mismatch");
 
   // Queries for rows [kPos0, kPos0 + kRows).
   std::vector<float> h_q(static_cast<std::size_t>(kRows) * kLdProj);
@@ -301,9 +297,8 @@ void TestCodecPair(kv::RowCodec kc, kv::RowCodec vc) {
               h_q.size() * sizeof(float));
   const float* d_q = d_proj + static_cast<std::size_t>(kPos0) * kLdProj;
 
-  const auto ref_dense =
-      CpuAttention(h_q, kLdProj, dec_k, dec_v, kPos0, kRows, nullptr, nullptr,
-                   0);
+  const auto ref_dense = CpuAttention(h_q, kLdProj, dec_k, dec_v, kPos0, kRows,
+                                      nullptr, nullptr, 0);
 
   std::vector<float> got_out(static_cast<std::size_t>(kRows) * C::kQ);
   const auto fetch_out = [&] {
@@ -314,10 +309,9 @@ void TestCodecPair(kv::RowCodec kc, kv::RowCodec vc) {
   };
 
   // 2a. AttentionSplitCombine (dense).
-  Require(hipk::AttentionSplitCombine(nullptr, d_q, kLdProj, d_k_store,
-                                      d_v_store, kPos0, kRows, nullptr, nullptr,
-                                      0, d_out, C::kQ, d_part, 0, waits, kc,
-                                      vc),
+  Require(hipk::AttentionSplitCombine(
+              nullptr, d_q, kLdProj, d_k_store, d_v_store, kPos0, kRows,
+              nullptr, nullptr, 0, d_out, C::kQ, d_part, 0, waits, kc, vc),
           "AttentionSplitCombine did not launch");
   fetch_out();
   const float err_split = MaxAbsDiff(got_out, ref_dense);
@@ -326,8 +320,8 @@ void TestCodecPair(kv::RowCodec kc, kv::RowCodec vc) {
   // 2b. AttentionSplitCombineLanes (dense, split across 2 lanes).
   hipk::AttnLanes attn_lanes{};
   attn_lanes.lane[attn_lanes.n++] = {d_k_store, d_v_store, kPos0, 0, 5, false};
-  attn_lanes.lane[attn_lanes.n++] = {d_k_store, d_v_store, kPos0 + 5, 5, 3,
-                                     false};
+  attn_lanes.lane[attn_lanes.n++] = {d_k_store, d_v_store, kPos0 + 5,
+                                     5,         3,         false};
   Require(hipk::AttentionSplitCombineLanes(nullptr, d_q, kLdProj, attn_lanes,
                                            nullptr, nullptr, 0, d_out, C::kQ,
                                            d_part, waits, kc, vc),
@@ -368,9 +362,8 @@ void TestCodecPair(kv::RowCodec kc, kv::RowCodec vc) {
   CheckHip(hipMemcpy(d_cnt, h_cnt.data(), h_cnt.size() * sizeof(std::int32_t),
                      hipMemcpyHostToDevice),
            "copy cnt");
-  const auto ref_sparse =
-      CpuAttention(h_q, kLdProj, dec_k, dec_v, kPos0, kRows, &h_sel, &h_cnt,
-                   kSelLd);
+  const auto ref_sparse = CpuAttention(h_q, kLdProj, dec_k, dec_v, kPos0, kRows,
+                                       &h_sel, &h_cnt, kSelLd);
   hipk::AttentionPrefill(nullptr, d_q, kLdProj, d_k_store, d_v_store, kPos0,
                          kRows, d_sel, d_cnt, kSelLd, d_out,
                          hipk::ActPrecision::kF16, C::kQ, kc, vc);
@@ -405,44 +398,51 @@ void TestStateLayoutAndEnv() {
     cfg.blocks.push_back({gufo::models::nemochonk::Mixer::kMqa,
                           gufo::models::nemochonk::Ffn::kMoe});
   const StateLayout f16(cfg, true, KvCodecSpec{});
-  const StateLayout q8(
-      cfg, true,
-      KvCodecSpec{kv::RowCodec::kQ8_0, kv::RowCodec::kQ8_0, kv::RowCodec::kQ8_0,
-                  kv::RowCodec::kQ8_0});
-  const StateLayout q8q4(
-      cfg, true,
-      KvCodecSpec{kv::RowCodec::kQ8_0, kv::RowCodec::kQ4_0, kv::RowCodec::kQ8_0,
-                  kv::RowCodec::kQ4_0});
-  const StateLayout q4(
-      cfg, true,
-      KvCodecSpec{kv::RowCodec::kQ4_0, kv::RowCodec::kQ4_0, kv::RowCodec::kQ4_0,
-                  kv::RowCodec::kQ4_0});
+  const StateLayout q8(cfg, true,
+                       KvCodecSpec{kv::RowCodec::kQ8_0, kv::RowCodec::kQ8_0,
+                                   kv::RowCodec::kQ8_0, kv::RowCodec::kQ8_0});
+  const StateLayout q8q4(cfg, true,
+                         KvCodecSpec{kv::RowCodec::kQ8_0, kv::RowCodec::kQ4_0,
+                                     kv::RowCodec::kQ8_0, kv::RowCodec::kQ4_0});
+  const StateLayout q4(cfg, true,
+                       KvCodecSpec{kv::RowCodec::kQ4_0, kv::RowCodec::kQ4_0,
+                                   kv::RowCodec::kQ4_0, kv::RowCodec::kQ4_0});
   Require(f16.RowBytesPerToken() == 9U * (512 + 512 + 256), "f16 row bytes");
   Require(q8.RowBytesPerToken() == 9U * (272 + 272 + 256), "q8 row bytes");
   Require(q8q4.RowBytesPerToken() == 9U * (272 + 144 + 256), "q8q4 row bytes");
   Require(q4.RowBytesPerToken() == 9U * (144 + 144 + 256), "q4 row bytes");
 
-  setenv("GUFO_KV_CACHE_TYPE", "q8_0_q4_0", 1);
-  setenv("GUFO_MTP_KV_CACHE_TYPE", "f16", 1);
-  const auto parsed = ParseKvCodecFromEnv();
+  const auto parsed = ParseKvCodec("q8_0_q4_0", "f16");
   Require(parsed.k == kv::RowCodec::kQ8_0 && parsed.v == kv::RowCodec::kQ4_0 &&
               parsed.mtp_k == kv::RowCodec::kF16 &&
               parsed.mtp_v == kv::RowCodec::kF16,
-          "ParseKvCodecFromEnv mixed trunk/mtp");
-  setenv("GUFO_KV_CACHE_TYPE", "bogus", 1);
-  bool threw = false;
-  try {
-    (void)ParseKvCodecFromEnv();
-  } catch (const std::invalid_argument&) {
-    threw = true;
+          "ParseKvCodec mixed trunk/mtp");
+  const auto inherited = ParseKvCodec("q8_0");
+  Require(inherited.k == kv::RowCodec::kQ8_0 &&
+              inherited.v == kv::RowCodec::kQ8_0 &&
+              inherited.mtp_k == kv::RowCodec::kQ8_0 &&
+              inherited.mtp_v == kv::RowCodec::kQ8_0,
+          "ParseKvCodec inherits trunk for mtp");
+  for (const char* invalid : {"bogus", "fp16", "q8", "q8_q4", "q4"}) {
+    bool threw = false;
+    try {
+      (void)ParseKvCodec(invalid);
+    } catch (const std::invalid_argument&) {
+      threw = true;
+    }
+    Require(threw, "ParseKvCodec must reject non-canonical or invalid value");
   }
-  Require(threw, "ParseKvCodecFromEnv must throw on invalid value");
-  unsetenv("GUFO_KV_CACHE_TYPE");
-  unsetenv("GUFO_MTP_KV_CACHE_TYPE");
-  std::printf("[PASS] nemochonk_kv_codec_test [layout+env]: f16=%zuB q8=%zuB "
-              "q8q4=%zuB q4=%zuB per token (9 MQA layers)\n",
-              f16.RowBytesPerToken(), q8.RowBytesPerToken(),
-              q8q4.RowBytesPerToken(), q4.RowBytesPerToken());
+  const auto f16_plan = f16.BackingPlan(64ULL << 20);
+  const auto q8_plan = q8.BackingPlan(64ULL << 20);
+  Require(!f16_plan.empty() && f16_plan.front().block_bytes == 65536U,
+          "f16 BackingPlan keeps 64 KiB page");
+  Require(!q8_plan.empty() && q8_plan.front().block_bytes == 16384U,
+          "quantized BackingPlan uses 16 KiB page");
+  std::printf(
+      "[PASS] nemochonk_kv_codec_test [layout+parse]: f16=%zuB q8=%zuB "
+      "q8q4=%zuB q4=%zuB per token (9 MQA layers)\n",
+      f16.RowBytesPerToken(), q8.RowBytesPerToken(), q8q4.RowBytesPerToken(),
+      q4.RowBytesPerToken());
 }
 
 }  // namespace

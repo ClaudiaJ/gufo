@@ -5,7 +5,7 @@
 // supplies a producer (where K/V values come from) and a consumer (how that
 // model's attention reads them).
 //
-// The full contract is in docs/kv-codec.md. The rules that matter most:
+// The rules that matter most:
 //
 //   - Both formats quantize per 32-element block, independently. No block's
 //     scale depends on another block.
@@ -40,7 +40,7 @@
 // The numeric contract was derived in the Gufetto community fork of Gufo
 // for its Flash-Next q8 KV work and is documented there. This implementation
 // is written independently against that contract so one codec can serve
-// every model in this tree. See docs/kv-codec.md for provenance.
+// every model in this tree.
 #ifndef GUFO_RUNTIME_QUANT_KV_CODEC_CODEC_HPP_
 #define GUFO_RUNTIME_QUANT_KV_CODEC_CODEC_HPP_
 

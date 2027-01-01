@@ -991,14 +991,16 @@ std::unique_ptr<Engine> Engine::Load(
     e->config_ = w.config;
     e->kv_codec_ = ParseKvCodecFromEnv();
     if (!e->kv_codec_.IsDefaultF16()) {
-      std::fprintf(stderr,
-                   "[nemochonk] KV cache codec: trunk=%s (%zu/%zu B/row), "
-                   "mtp=%s (%zu/%zu B/row), idx=f16 (256 B/row)\n",
-                   KvCodecName(e->kv_codec_.k, e->kv_codec_.v).c_str(),
-                   KvRowBytes(e->kv_codec_.k), KvRowBytes(e->kv_codec_.v),
-                   KvCodecName(e->kv_codec_.mtp_k, e->kv_codec_.mtp_v).c_str(),
-                   KvRowBytes(e->kv_codec_.mtp_k),
-                   KvRowBytes(e->kv_codec_.mtp_v));
+      server::Logger::Info(
+          "nemochonk",
+          "KV cache codec: trunk=" +
+              KvCodecName(e->kv_codec_.k, e->kv_codec_.v) + " (" +
+              std::to_string(KvRowBytes(e->kv_codec_.k)) + "/" +
+              std::to_string(KvRowBytes(e->kv_codec_.v)) + " B/row), mtp=" +
+              KvCodecName(e->kv_codec_.mtp_k, e->kv_codec_.mtp_v) + " (" +
+              std::to_string(KvRowBytes(e->kv_codec_.mtp_k)) + "/" +
+              std::to_string(KvRowBytes(e->kv_codec_.mtp_v)) +
+              " B/row), idx=f16 (256 B/row)");
     }
     e->max_context_ = std::min<std::size_t>(
         max_context == 0 ? w.config.context_length : max_context,
@@ -1396,6 +1398,7 @@ Engine::Need Engine::Count(std::size_t weights, std::size_t mtp_weights,
                            bool stream, bool managed) const {
   Engine counter;
   counter.config_ = config_;
+  counter.kv_codec_ = kv_codec_;
   counter.max_context_ = max_context_;
   counter.blocks_ = blocks_;
   counter.gdp_blocks_ = gdp_blocks_;
@@ -2227,22 +2230,20 @@ void Engine::BatchMixer(const DeviceBlock& b, int il, Scratch& sc, int rows,
   }
   // Every lane's attention in one launch when each lane's own call would
   // run AttentionSplitCombine; else lane by lane.
-  if (!hipk::AttentionSplitCombineLanes(st, sc.proj, Fused::kMqaRows, attn,
-                                        sc.sel, sc.count, C::kIdxTopK, sc.o,
-                                        kLdQ, sc.score, waits_, k_codec,
-                                        v_codec)) {
+  if (!hipk::AttentionSplitCombineLanes(
+          st, sc.proj, Fused::kMqaRows, attn, sc.sel, sc.count, C::kIdxTopK,
+          sc.o, kLdQ, sc.score, waits_, k_codec, v_codec)) {
     for (int l = 0; l < sc.nlanes; ++l) {
       const Lane& L = sc.lanes[l];
       Session::Mqa& m = lane_mqa(L);
       const int p0 = static_cast<int>(L.pos0);
       const bool sparse =
           L.pos0 + static_cast<std::size_t>(L.rows) > C::kIdxTopK;
-      hipk::Attention(st, row(sc.proj, L.row0, Fused::kMqaRows),
-                      Fused::kMqaRows, m.k, m.v, p0, L.rows,
-                      sparse ? row(sc.sel, L.row0, C::kIdxTopK) : nullptr,
-                      sparse ? sc.count + L.row0 : nullptr, C::kIdxTopK,
-                      row(sc.o, L.row0, kLdQ), kLdQ, sc.score, 0, waits_,
-                      k_codec, v_codec);
+      hipk::Attention(
+          st, row(sc.proj, L.row0, Fused::kMqaRows), Fused::kMqaRows, m.k, m.v,
+          p0, L.rows, sparse ? row(sc.sel, L.row0, C::kIdxTopK) : nullptr,
+          sparse ? sc.count + L.row0 : nullptr, C::kIdxTopK,
+          row(sc.o, L.row0, kLdQ), kLdQ, sc.score, 0, waits_, k_codec, v_codec);
     }
   }
   Mm(sc, b.mqa_out, sc.o, kLdQ, sc.upd, kLdU, rows, hipk::Epilogue::kStore);

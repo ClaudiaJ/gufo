@@ -338,11 +338,11 @@ __global__ __launch_bounds__(256) void MqaProjEpilogueKernel(
     float* __restrict__ xq, float eps) {
   __shared__ float red[32];
   const int task = blockIdx.x, t = blockIdx.y;
-  MqaEpilogueTask<KCodec, VCodec>(
-      task, t, static_cast<std::size_t>(pos0 + t),
-      proj + static_cast<std::size_t>(t) * ld_proj, k_off, v_off, idx_off,
-      k_cache, v_cache, idx_cache, kn_w, kn_b, xa, ldxa, qn_w, qn_b, xq, eps,
-      red);
+  MqaEpilogueTask<KCodec, VCodec>(task, t, static_cast<std::size_t>(pos0 + t),
+                                  proj + static_cast<std::size_t>(t) * ld_proj,
+                                  k_off, v_off, idx_off, k_cache, v_cache,
+                                  idx_cache, kn_w, kn_b, xa, ldxa, qn_w, qn_b,
+                                  xq, eps, red);
 }
 
 /// MqaProjEpilogueKernel over lanes: batch row blockIdx.y writes to its
@@ -750,8 +750,8 @@ __device__ __forceinline__ void SplitBlock(AttnLds& L, int sp, int t, int cnt,
     const std::uint32_t off = (static_cast<std::uint32_t>(key) * kHeadDim +
                                static_cast<std::uint32_t>(col)) *
                               static_cast<std::uint32_t>(sizeof(__half));
-    return reinterpret_cast<const __half*>(
-        static_cast<const char*>(base) + off);
+    return reinterpret_cast<const __half*>(static_cast<const char*>(base) +
+                                           off);
   };
   const auto load_k8 = [&](const void* base, int key) -> uint4 {
     if constexpr (KCodec == quant::kv_codec::RowCodec::kF16) {
@@ -1002,8 +1002,7 @@ __device__ __forceinline__ void AttnBlock(
 template<quant::kv_codec::RowCodec KCodec, quant::kv_codec::RowCodec VCodec>
 __global__ __launch_bounds__(kAttnThreads) void AttentionSplitCombineKernel(
     const float* __restrict__ q, int ldq, const void* __restrict__ kc,
-    const void* __restrict__ vc, int pos0,
-    const std::int32_t* __restrict__ sel,
+    const void* __restrict__ vc, int pos0, const std::int32_t* __restrict__ sel,
     const std::int32_t* __restrict__ count, int sel_ld, int rows,
     float* __restrict__ part, float* __restrict__ out, int ldo, int tree_mode,
     WaitBound waits) {

@@ -20,9 +20,14 @@
 
 namespace gufo::hip::kv_codec {
 
-/// Largest finite binary16 value. Device kernels saturate block absmax here so
-/// stored binary16 scales and reconstructed values stay finite.
+/// Largest finite binary16 value.
 inline constexpr float kMaxFiniteHalf = 65504.0F;
+
+/// Largest q8_0 block absmax whose rounded binary16 scale (`515.5h`) keeps
+/// `127 * scale <= kMaxFiniteHalf` (`127 * 515.5 = 65468.5`). Capping at
+/// `65504.0F` instead would round `65504 / 127 = 515.78` up to `516.0h`,
+/// overflowing `127 * 516 = 65532` to `+inf` on binary16 decode.
+inline constexpr float kMaxQ8Absmax = 515.5F * 127.0F;
 
 /// Device mirror of `gufo::quant::kv_codec::BlockQ8_0` (34 bytes).
 struct DeviceBlockQ8_0 {
@@ -63,18 +68,31 @@ static_assert(sizeof(DeviceBlockQ4_0) == sizeof(quant::kv_codec::BlockQ4_0));
 
 /// Computes the unrounded binary32 q8_0 scale for a block with absmax `amax`.
 [[nodiscard]] __host__ __device__ inline float Q8Scale(float amax) noexcept {
-  const float capped = amax < kMaxFiniteHalf ? amax : kMaxFiniteHalf;
+  const float capped = amax < kMaxQ8Absmax ? amax : kMaxQ8Absmax;
+#if defined(__HIP_DEVICE_COMPILE__)
+  return __fdiv_rn(capped, 127.0F);
+#else
   return capped / 127.0F;
+#endif
 }
 
 /// Canonical ggml q8_0 rounding: ties away from zero, matching `std::roundf`
 /// (not hardware float-to-int round-to-nearest-even).
 [[nodiscard]] __host__ __device__ inline std::int8_t Q8Code(
     float value, float scale) noexcept {
-  if (scale == 0.0F) {
+  if (scale == 0.0F || !(value == value) || !(scale == scale)) {
     return 0;
   }
-  const float scaled = value / scale;
+#if defined(__HIP_DEVICE_COMPILE__)
+  float scaled = __fdiv_rn(value, scale);
+#else
+  float scaled = value / scale;
+#endif
+  if (scaled > 127.0F) {
+    scaled = 127.0F;
+  } else if (scaled < -127.0F) {
+    scaled = -127.0F;
+  }
   const float truncated = truncf(scaled);
   const float fraction = scaled - truncated;
   int code = static_cast<int>(truncated);
@@ -180,8 +198,8 @@ template<quant::kv_codec::RowCodec Codec>
     const void* base, std::size_t row, std::uint32_t head_dim,
     std::uint32_t elem_offset) noexcept {
   if constexpr (Codec == quant::kv_codec::RowCodec::kF16) {
-    const auto* p = static_cast<const __half*>(base) + row * head_dim +
-                    elem_offset;
+    const auto* p =
+        static_cast<const __half*>(base) + row * head_dim + elem_offset;
     return *reinterpret_cast<const uint4*>(p);
   } else if constexpr (Codec == quant::kv_codec::RowCodec::kQ8_0) {
     const std::size_t blocks_per_row = head_dim / 32U;
@@ -220,6 +238,7 @@ template<quant::kv_codec::RowCodec Codec>
 #if defined(__HIPCC__)
 
 /// Wave32 absmax reduction across all 32 lanes.
+/// Precondition: all 32 lanes of the hardware wave32 must be active.
 [[nodiscard]] __device__ inline float Wave32MaxAbs(float value) noexcept {
   float a = fabsf(value);
 #pragma unroll
@@ -232,6 +251,8 @@ template<quant::kv_codec::RowCodec Codec>
 /// Wave32 signed-max reduction for q4_0 matching host sequential tie-breaking
 /// (`std::abs(x[i]) > amax`, so the lowest lane achieving the maximum magnitude
 /// wins ties deterministically).
+/// Precondition: all 32 lanes of the hardware wave32 must be active and
+/// `lane == static_cast<int>(__lane_id() & 31U)`.
 [[nodiscard]] __device__ inline float Wave32SignedMaxFirst(float value,
                                                            int lane) noexcept {
   float best_val = value;
@@ -252,8 +273,8 @@ template<quant::kv_codec::RowCodec Codec>
   return best_val;
 }
 
-/// Stores one 32-element q8_0 block cooperatively from one wave32 (lane `0..31`
-/// holds `val`).
+/// Stores one 32-element q8_0 block cooperatively from one full active wave32
+/// (`lane == static_cast<int>(__lane_id() & 31U)` holds `val`).
 __device__ inline void StoreBlockQ8Wave32(float val, int lane,
                                           DeviceBlockQ8_0* dst) noexcept {
   const float amax = Wave32MaxAbs(val);
@@ -264,15 +285,24 @@ __device__ inline void StoreBlockQ8Wave32(float val, int lane,
   dst->values[lane] = Q8Code(val, d);
 }
 
-/// Stores one 32-element q4_0 block cooperatively from one wave32 (lane `0..31`
-/// holds `val`).
+/// Stores one 32-element q4_0 block cooperatively from one full active wave32
+/// (`lane == static_cast<int>(__lane_id() & 31U)` holds `val`).
 __device__ inline void StoreBlockQ4Wave32(float val, int lane,
                                           DeviceBlockQ4_0* dst) noexcept {
   const float signed_max = Wave32SignedMaxFirst(val, lane);
   const float capped_abs = fminf(fabsf(signed_max), kMaxFiniteHalf);
   const float capped_signed = copysignf(capped_abs, signed_max);
-  const float d = capped_signed / -8.0F;
-  const float inv = (d == 0.0F) ? 0.0F : (1.0F / d);
+#if defined(__HIP_DEVICE_COMPILE__)
+  float d = __fdiv_rn(capped_signed, -8.0F);
+  float inv = (d == 0.0F) ? 0.0F : __fdiv_rn(1.0F, d);
+#else
+  float d = capped_signed / -8.0F;
+  float inv = (d == 0.0F) ? 0.0F : (1.0F / d);
+#endif
+  if (!isfinite(inv)) {
+    d = 0.0F;
+    inv = 0.0F;
+  }
   const std::uint8_t my_code = Q4Code(val, inv);
   const std::uint32_t high_code =
       static_cast<std::uint32_t>(__shfl_xor(static_cast<int>(my_code), 16, 32));

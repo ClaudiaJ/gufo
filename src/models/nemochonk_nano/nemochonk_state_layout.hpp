@@ -26,6 +26,7 @@
 #include <gufo/ext/experimental/kv_codec.hpp>
 #include <span>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -40,7 +41,6 @@ namespace gufo::models::nemochonk {
 class Session;
 
 inline constexpr std::uint32_t kStateLayoutVersion = 2;
-inline constexpr std::size_t kKvRowBytes = Config::kHeadDim * 2;  // f16
 inline constexpr std::size_t kIdxRowBytes = Config::kIdxDim * 2;  // f16
 
 /// Per-tensor KV cache codec selection for trunk MQA layers and MTP head.
@@ -79,6 +79,13 @@ struct KvCodecSpec {
 /// "q8_0_q4_0", or "q4_0").
 [[nodiscard]] std::string KvCodecName(quant::kv_codec::RowCodec k,
                                       quant::kv_codec::RowCodec v);
+
+/// Parses explicit canonical trunk and optional MTP codec strings
+/// ("f16", "q8_0", "q8_0_q4_0", or "q4_0"). Empty `trunk` defaults to "f16";
+/// empty `mtp` inherits `trunk`. Throws std::invalid_argument on any other
+/// value.
+[[nodiscard]] KvCodecSpec ParseKvCodec(std::string_view trunk,
+                                       std::string_view mtp = {});
 
 /// Reads `GUFO_KV_CACHE_TYPE` (default "f16") and optional
 /// `GUFO_MTP_KV_CACHE_TYPE` (default: inherit trunk). Throws

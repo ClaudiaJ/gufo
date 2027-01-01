@@ -191,12 +191,87 @@ void VerifyCodec(RowCodec codec, const std::vector<float>& input) {
             << " bytes), byte_mismatches=0, max_abs_diff=0.0\n";
 }
 
+void VerifyExtremeDeviceGuards() {
+  // 1. q8_0 near kMaxFiniteHalf (65504.0F): scale must cap at 515.5h so
+  //    reconstructed 127 * scale = 65468.5 stays finite (never +inf/NaN).
+  {
+    std::vector<float> input(32, 0.0F);
+    input[0] = 65504.0F;
+    input[1] = -65504.0F;
+    input[2] = 65502.0F;
+    input[3] = 32768.0F;
+    float* d_in = nullptr;
+    std::uint8_t* d_blocks = nullptr;
+    float* d_dec = nullptr;
+    CHECK_HIP(hipMalloc(&d_in, 32 * sizeof(float)));
+    CHECK_HIP(hipMalloc(&d_blocks, sizeof(DeviceBlockQ8_0)));
+    CHECK_HIP(hipMalloc(&d_dec, 32 * sizeof(float)));
+    CHECK_HIP(hipMemcpy(d_in, input.data(), 32 * sizeof(float),
+                        hipMemcpyHostToDevice));
+    StoreAndLoadQ8Kernel<<<1, 32>>>(d_in, d_blocks, d_dec, 1);
+    CHECK_HIP(hipDeviceSynchronize());
+    std::vector<float> dec(32, 0.0F);
+    CHECK_HIP(hipMemcpy(dec.data(), d_dec, 32 * sizeof(float),
+                        hipMemcpyDeviceToHost));
+    CHECK_HIP(hipFree(d_in));
+    CHECK_HIP(hipFree(d_blocks));
+    CHECK_HIP(hipFree(d_dec));
+    for (std::size_t i = 0; i < 32; ++i) {
+      if (!std::isfinite(dec[i])) {
+        std::cerr << "FAIL [q8_0 extreme]: non-finite decoded value at " << i
+                  << "\n";
+        std::exit(1);
+      }
+    }
+    if (dec[0] < 65000.0F || dec[1] > -65000.0F) {
+      std::cerr << "FAIL [q8_0 extreme]: unexpected magnitude " << dec[0]
+                << ", " << dec[1] << "\n";
+      std::exit(1);
+    }
+    std::cout << "[PASS] kv_codec_hip_test [q8_0 extreme 65504]: finite ("
+              << dec[0] << ")\n";
+  }
+
+  // 2. q4_0 subnormal (1e-40F): inv = 1/d overflows to inf, must clamp to
+  //    finite zero block rather than producing NaN.
+  {
+    std::vector<float> input(32, 0.0F);
+    input[0] = 1.0e-40F;
+    input[7] = -1.0e-40F;
+    float* d_in = nullptr;
+    std::uint8_t* d_blocks = nullptr;
+    float* d_dec = nullptr;
+    CHECK_HIP(hipMalloc(&d_in, 32 * sizeof(float)));
+    CHECK_HIP(hipMalloc(&d_blocks, sizeof(DeviceBlockQ4_0)));
+    CHECK_HIP(hipMalloc(&d_dec, 32 * sizeof(float)));
+    CHECK_HIP(hipMemcpy(d_in, input.data(), 32 * sizeof(float),
+                        hipMemcpyHostToDevice));
+    StoreAndLoadQ4Kernel<<<1, 32>>>(d_in, d_blocks, d_dec, 1);
+    CHECK_HIP(hipDeviceSynchronize());
+    std::vector<float> dec(32, 0.0F);
+    CHECK_HIP(hipMemcpy(dec.data(), d_dec, 32 * sizeof(float),
+                        hipMemcpyDeviceToHost));
+    CHECK_HIP(hipFree(d_in));
+    CHECK_HIP(hipFree(d_blocks));
+    CHECK_HIP(hipFree(d_dec));
+    for (std::size_t i = 0; i < 32; ++i) {
+      if (!std::isfinite(dec[i]) || dec[i] != 0.0F) {
+        std::cerr << "FAIL [q4_0 subnormal]: expected finite 0.0 at " << i
+                  << ", got " << dec[i] << "\n";
+        std::exit(1);
+      }
+    }
+    std::cout << "[PASS] kv_codec_hip_test [q4_0 subnormal 1e-40]: finite 0\n";
+  }
+}
+
 }  // namespace
 
 int main() {
   const auto input = BuildEdgeCaseRows();
   VerifyCodec(RowCodec::kQ8_0, input);
   VerifyCodec(RowCodec::kQ4_0, input);
+  VerifyExtremeDeviceGuards();
   std::cout << "kv_codec_hip_test: ALL PASSED\n";
   return 0;
 }

@@ -280,10 +280,10 @@ namespace {
 long Run(Engine* e, const std::vector<std::int32_t>& ids, std::size_t prompt,
          int steps, unsigned seed) {
   std::printf("prompt of %zu tokens\n", prompt);
-  Check c{*e, ids, prompt,
-          StateLayout(e->config(), e->has_mtp(), e->kv_codec()),
-          {}, {},  nullptr, {},
-          {}, 0,   {}};
+  Check c{
+      *e, ids, prompt,  StateLayout(e->config(), e->has_mtp(), e->kv_codec()),
+      {}, {},  nullptr, {},
+      {}, 0,   {}};
   if (hipMalloc(&c.rows_dev, kV * 4 * Engine::kMaxBatchRows) != hipSuccess) {
     std::fprintf(stderr, "no device memory for the logits\n");
     return 1;
