@@ -319,6 +319,10 @@ public:
   /// pass after either call reads the pinned buffer and writes the other one.
   void SaveState(std::uint32_t valid_context);
   void RestoreState();
+  [[nodiscard]] bool HasSavedState() const noexcept { return has_saved_state_; }
+  [[nodiscard]] std::uint32_t SavedContext() const noexcept {
+    return saved_context_;
+  }
   /// Names the buffers one recurrent-state pass reads and writes. Call exactly
   /// once per forward, replay or prefill pass, before its first launch; every
   /// launch of the pass then writes `*_out`, so the pinned buffer survives
@@ -669,6 +673,17 @@ public:
   /// Copies the final-layer hidden state from the most recent forward pass.
   [[nodiscard]] std::span<const float> CopyLastHidden();
 
+  /// Evaluates independent suffix token sequences after the pinned prefix saved
+  /// by SaveState(pin_len), without mutating the pinned KV or recurrent states.
+  /// Shares the single prefill layer loop across all packed suffix tokens and
+  /// runs an exact prefix-suffix WMMA attention cascade (reading [0, pin_len)
+  /// once across all suffixes via lse_out merge) whenever supported.
+  /// Returns [suffixes.size() * hidden_size] final-layer hidden rows in request
+  /// order and restores the pinned state on return or exception.
+  [[nodiscard]] std::vector<float> ForwardSharedPrefixSuffixHidden(
+      std::uint32_t pin_len,
+      std::span<const std::span<const tokenization::TokenId>> suffixes);
+
   [[nodiscard]] std::uint32_t GetMaxPromptBatch() const noexcept {
     return arena_.GetMaxBatch();
   }
@@ -749,9 +764,20 @@ private:
                                                 tokenization::TokenId,
                                                 std::uint32_t, bool);
   decltype(&ForwardTokenImpl<false>) forward_token_ = &ForwardTokenImpl<false>;
+  struct SharedPrefixSegment {
+    std::size_t row_offset{0};
+    std::size_t length{0};
+  };
+  struct SharedPrefixBatchPlan {
+    std::uint32_t pin_len{0};
+    std::size_t max_suffix_len{0};
+    std::span<const SharedPrefixSegment> segments;
+    std::vector<float>* final_hiddens{nullptr};
+  };
   template<bool Adapted>
   tokenization::TokenId ForwardPromptChunkImpl(
-      std::span<const tokenization::TokenId>, std::uint32_t, bool);
+      std::span<const tokenization::TokenId>, std::uint32_t, bool,
+      const SharedPrefixBatchPlan* = nullptr);
   template<bool Adapted>
   static std::vector<tokenization::TokenId> ForwardTokenBatchImpl(
       std::span<const QwenGpuBatchItem>);

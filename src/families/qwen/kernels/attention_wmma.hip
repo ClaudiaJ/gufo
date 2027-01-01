@@ -145,7 +145,7 @@ __device__ __forceinline__ void WmmaCausalAttentionBody(
     const __half* __restrict__ v_cache_f16, float* __restrict__ out_context,
     std::uint32_t start_pos, std::size_t batch_size,
     float* __restrict__ lse_out, std::uint32_t key_begin,
-    std::uint32_t first_query) {
+    std::uint32_t first_query, std::uint32_t key_end) {
   constexpr std::uint32_t kGqa = kQueryHeads / kKvHeads;
   constexpr std::uint32_t kAttnWidth = kQueryHeads * kHeadDim;
   static_assert(kQueryHeads % kKvHeads == 0 && (kGqa % kWmmaHeads) == 0,
@@ -238,7 +238,8 @@ __device__ __forceinline__ void WmmaCausalAttentionBody(
   float running_sum = 0.0F;
 
   const std::uint32_t context_end =
-      start_pos + static_cast<std::uint32_t>(batch_size);
+      key_end != 0 ? key_end
+                   : (start_pos + static_cast<std::uint32_t>(batch_size));
   const std::uint32_t max_visible =
       min(context_end, start_pos + query_start + kQueryRows);
 
@@ -607,11 +608,12 @@ __launch_bounds__(256, (__clang_major__ >= 24 && kHeadMajor) ? 6 : 2) __global__
                              std::uint32_t start_pos, std::size_t batch_size,
                              float* __restrict__ lse_out,
                              std::uint32_t key_begin,
-                             std::uint32_t first_query) {
+                             std::uint32_t first_query,
+                             std::uint32_t key_end) {
   WmmaCausalAttentionBody<kQueryRows, kKeys, kHeadMajor,
                           detail::kTiledAttentionQueryHeads>(
       q, gate, k_cache_f16, v_cache_f16, out_context, start_pos, batch_size,
-      lse_out, key_begin, first_query);
+      lse_out, key_begin, first_query, key_end);
 }
 
 template<std::uint32_t kQueryRows, std::uint32_t kKeys, bool kHeadMajor = false>
@@ -624,11 +626,46 @@ __launch_bounds__(256, (__clang_major__ >= 24 && kHeadMajor) ? 6 : 2) __global__
                                std::uint32_t start_pos, std::size_t batch_size,
                                float* __restrict__ lse_out,
                                std::uint32_t key_begin,
-                               std::uint32_t first_query) {
+                               std::uint32_t first_query,
+                               std::uint32_t key_end) {
   WmmaCausalAttentionBody<kQueryRows, kKeys, kHeadMajor,
                           detail::kWmmaAttentionQueryHeads16>(
       q, gate, k_cache_f16, v_cache_f16, out_context, start_pos, batch_size,
-      lse_out, key_begin, first_query);
+      lse_out, key_begin, first_query, key_end);
+}
+
+__global__ void MergePrefixSuffixAttentionKernel(
+    const float* __restrict__ o_prefix, const float* __restrict__ lse_prefix,
+    std::size_t lse_prefix_stride, std::size_t lse_prefix_row_offset,
+    const float* __restrict__ o_suffix, const float* __restrict__ lse_suffix,
+    const float* __restrict__ gate, float* __restrict__ out, std::size_t rows,
+    std::uint32_t num_heads, std::uint32_t head_dim) {
+  const std::size_t row = blockIdx.y;
+  const std::uint32_t head = blockIdx.x;
+  if (row >= rows || head >= num_heads) {
+    return;
+  }
+  const float lse_p =
+      lse_prefix[(static_cast<std::size_t>(head) * lse_prefix_stride) +
+                 lse_prefix_row_offset + row];
+  const float lse_s =
+      lse_suffix[(static_cast<std::size_t>(head) * rows) + row];
+  const float m = fmaxf(lse_p, lse_s);
+  const float wp = isfinite(lse_p) ? __expf(lse_p - m) : 0.0F;
+  const float ws = isfinite(lse_s) ? __expf(lse_s - m) : 0.0F;
+  const float denom = wp + ws;
+  const float inv = denom > 0.0F ? (1.0F / denom) : 0.0F;
+  const float sp = wp * inv;
+  const float ss = ws * inv;
+  const std::size_t base =
+      ((row * num_heads) + head) * static_cast<std::size_t>(head_dim);
+  for (std::uint32_t d = threadIdx.x; d < head_dim; d += blockDim.x) {
+    float val = (sp * o_prefix[base + d]) + (ss * o_suffix[base + d]);
+    if (gate != nullptr) {
+      val *= 1.0F / (1.0F + __expf(-gate[base + d]));
+    }
+    out[base + d] = val;
+  }
 }
 
 // FFN scratch is idle during attention. Keep K head-major and transpose each
@@ -682,10 +719,15 @@ bool LaunchQwenWmmaAttention(
     std::uint32_t num_kv_heads, std::uint32_t head_dim, hipStream_t stream,
     float* lse_out, std::uint32_t key_begin, bool skip_kv_write,
     std::span<float> packed_k_workspace, std::span<float> packed_v_workspace,
-    std::size_t first_query) {
+    std::size_t first_query, std::uint32_t key_end) {
+  if (key_end != 0) {
+    if (!skip_kv_write || key_begin >= key_end || key_end > max_context) {
+      return false;
+    }
+  }
   const detail::AttentionSupportParams support_params{
-      .batch_size = batch_size,
-      .start_pos = start_pos,
+      .batch_size = key_end != 0 ? static_cast<std::size_t>(key_end) : batch_size,
+      .start_pos = key_end != 0 ? 0u : start_pos,
       .max_context = max_context,
       .num_heads = num_heads,
       .num_kv_heads = num_kv_heads,
@@ -693,7 +735,7 @@ bool LaunchQwenWmmaAttention(
       .has_k_cache_f16 = k_cache_f16 != nullptr,
       .has_v_cache_f16 = v_cache_f16 != nullptr,
   };
-  if (!detail::IsWmmaAttentionSupported(support_params) ||
+  if (batch_size == 0 || !detail::IsWmmaAttentionSupported(support_params) ||
       first_query >= batch_size || first_query % kWmmaQueryRows != 0) {
     return false;
   }
@@ -729,7 +771,9 @@ bool LaunchQwenWmmaAttention(
         static_cast<unsigned int>(
             (batch_size - first_query + kWmmaQueryRows - 1) / kWmmaQueryRows),
         kKvHeads * (kGqa / kWmmaHeads));
-    const auto length = start_pos + static_cast<std::uint32_t>(batch_size);
+    const auto length =
+        key_end != 0 ? key_end
+                     : (start_pos + static_cast<std::uint32_t>(batch_size));
     const std::size_t key_head_bytes =
         static_cast<std::size_t>(length) * kHeadDim * sizeof(__half);
     const std::size_t value_head_bytes =
@@ -764,7 +808,7 @@ bool LaunchQwenWmmaAttention(
                   packed_k, packed_v, out_context + query_offset, start_pos,
                   batch_size,
                   lse_out ? lse_out + first * kGqa * batch_size : nullptr,
-                  key_begin, static_cast<std::uint32_t>(first_query));
+                  key_begin, static_cast<std::uint32_t>(first_query), key_end);
         } else {
           WmmaCausalAttention<kWmmaQueryRows, kWmmaKeys, true>
               <<<group_grid, block_size, 0, stream>>>(
@@ -772,7 +816,7 @@ bool LaunchQwenWmmaAttention(
                   packed_k, packed_v, out_context + query_offset, start_pos,
                   batch_size,
                   lse_out ? lse_out + first * kGqa * batch_size : nullptr,
-                  key_begin, static_cast<std::uint32_t>(first_query));
+                  key_begin, static_cast<std::uint32_t>(first_query), key_end);
         }
       }
       return;
@@ -781,12 +825,14 @@ bool LaunchQwenWmmaAttention(
       WmmaCausalAttention16<kWmmaQueryRows, kWmmaKeys>
           <<<grid, block_size, 0, stream>>>(
               q, gate, layer_k, layer_v, out_context, start_pos, batch_size,
-              lse_out, key_begin, static_cast<std::uint32_t>(first_query));
+              lse_out, key_begin, static_cast<std::uint32_t>(first_query),
+              key_end);
     } else {
       WmmaCausalAttention<kWmmaQueryRows, kWmmaKeys>
           <<<grid, block_size, 0, stream>>>(
               q, gate, layer_k, layer_v, out_context, start_pos, batch_size,
-              lse_out, key_begin, static_cast<std::uint32_t>(first_query));
+              lse_out, key_begin, static_cast<std::uint32_t>(first_query),
+              key_end);
     }
   };
 
@@ -799,6 +845,22 @@ bool LaunchQwenWmmaAttention(
     return true;
   }
   return false;
+}
+
+void LaunchMergePrefixSuffixAttention(
+    const float* o_prefix, const float* lse_prefix,
+    std::size_t lse_prefix_stride, std::size_t lse_prefix_row_offset,
+    const float* o_suffix, const float* lse_suffix, const float* gate,
+    float* out, std::size_t rows, std::uint32_t num_heads,
+    std::uint32_t head_dim, hipStream_t stream) {
+  if (rows == 0 || num_heads == 0 || head_dim == 0) {
+    return;
+  }
+  const dim3 grid(num_heads, static_cast<unsigned int>(rows));
+  const std::uint32_t threads = head_dim >= 256 ? 256u : head_dim;
+  MergePrefixSuffixAttentionKernel<<<grid, threads, 0, stream>>>(
+      o_prefix, lse_prefix, lse_prefix_stride, lse_prefix_row_offset, o_suffix,
+      lse_suffix, gate, out, rows, num_heads, head_dim);
 }
 
 }  // namespace gufo::hip

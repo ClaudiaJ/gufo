@@ -130,6 +130,9 @@ if (ENGINE_ENABLE_HIP)
   add_qwen_hip_test(qwen_attention_wmma_prefill_ops_test
     src/models/qwen/tests/hip/attention/wmma_prefill_ops_test.cpp
     "hip;gpu;kernels;qwen;qwen-kernel-oracle;slow;attention;prefill;opt-c177-attn-wmma")
+  add_qwen_hip_test(qwen_shared_prefix_cascade_ops_test
+    src/models/qwen/tests/hip/shared_prefix_cascade_ops_test.cpp
+    "hip;gpu;kernels;qwen;prefill;shared-prefix")
   add_qwen_hip_test(qwen_attention_projection_ops_test
     src/models/qwen/tests/hip/attention/projection_ops_test.cpp
     "hip;gpu;kernels;qwen;qwen-kernel-oracle;slow;attention;ssm;projection")
