@@ -153,6 +153,11 @@ int main(int argc, char** argv) {
   if (!tok) {
     std::string terr;
     tok = nemochonk::text::Tokenizer::CreateFromGguf(model, &terr);
+    if (!tok && engine->engram() && engine->engram()->IsActive()) {
+      std::fprintf(stderr, "nemochonk_oracle: Engram active but tokenizer load failed: %s\n",
+                   terr.c_str());
+      return 1;
+    }
   }
   if (tok) {
     engine->SetTokenBytesFn(

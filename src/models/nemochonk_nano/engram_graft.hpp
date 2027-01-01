@@ -48,6 +48,7 @@ public:
           used_npu(other.used_npu),
           direct_kv_pinned(other.direct_kv_pinned),
           direct_kv_guard(std::move(other.direct_kv_guard)),
+          npu_fallback_e(std::move(other.npu_fallback_e)),
           e_fp32(std::move(other.e_fp32)),
           k_host(std::move(other.k_host)),
           v_host(std::move(other.v_host)),
@@ -65,6 +66,7 @@ public:
         used_npu = other.used_npu;
         direct_kv_pinned = other.direct_kv_pinned;
         direct_kv_guard = std::move(other.direct_kv_guard);
+        npu_fallback_e = std::move(other.npu_fallback_e);
         e_fp32 = std::move(other.e_fp32);
         k_host = std::move(other.k_host);
         v_host = std::move(other.v_host);
@@ -105,6 +107,7 @@ public:
     bool used_npu{false};
     bool direct_kv_pinned{false};
     std::shared_ptr<std::atomic<bool>> direct_kv_guard;
+    std::shared_ptr<std::vector<float>> npu_fallback_e;
     std::vector<float> e_fp32;
     std::vector<float> k_host;
     std::vector<float> v_host;

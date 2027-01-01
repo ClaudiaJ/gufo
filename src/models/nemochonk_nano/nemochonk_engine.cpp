@@ -913,6 +913,7 @@ Engine::~Engine() {
     (void)hipStreamSynchronize(stream_);
   if (side_ != nullptr)  // a prefetch nothing waited for
     (void)hipStreamSynchronize(side_);
+  engram_.reset();
   ReleasePrefillScratch();
   expert_store_.reset();
   if (route_ev_ != nullptr)
@@ -3255,15 +3256,19 @@ void Engine::Pass(Session& s, Scratch& sc, const std::int32_t* tokens_host,
           sc.hc_xa_f16 = false;
         }
         // Schedule next prefill chunk warmup while GPU runs Layers 1..N.
-        const std::span<const std::int32_t> la =
-            !active_lookahead_.empty()
-                ? active_lookahead_
-                : std::span<const std::int32_t>(prefill_lookahead_);
-        if (!la.empty() && tok_bytes_fn_) {
-          engram_->ScheduleLookahead(s.history(), la, tok_bytes_fn_,
-                                     img_token_id_);
-          if (active_lookahead_.empty())
-            prefill_lookahead_.clear();
+        // Gate strictly on sc.prefill so decode/verify passes interleaved
+        // during layered-prefill yields never corrupt prefill_lookahead_.
+        if (sc.prefill) {
+          const std::span<const std::int32_t> la =
+              !active_lookahead_.empty()
+                  ? active_lookahead_
+                  : std::span<const std::int32_t>(prefill_lookahead_);
+          if (!la.empty() && tok_bytes_fn_) {
+            engram_->ScheduleLookahead(s.history(), la, tok_bytes_fn_,
+                                       img_token_id_);
+            if (active_lookahead_.empty())
+              prefill_lookahead_.clear();
+          }
         }
       }
     }

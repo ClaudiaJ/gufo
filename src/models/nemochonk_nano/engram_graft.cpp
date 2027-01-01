@@ -155,6 +155,74 @@ struct EngramGraft::Impl {
   bool stop_worker = false;
   std::thread worker;
 
+  // Dedicated persistent NPU dispatch thread so Layer1TableStore::GatherBatch
+  // stays exclusively on `worker` (preserving SINGLE_ISSUER|DEFER_TASKRUN
+  // io_uring) while BfpGemm::Run(band_i) overlaps GatherBatch(band_{i+1}).
+  std::mutex npu_thr_mu;
+  std::condition_variable npu_thr_cv;
+  std::function<void()> npu_thr_fn;
+  std::exception_ptr npu_thr_err;
+  bool npu_thr_busy = false;
+  bool npu_thr_stop = false;
+  std::thread npu_worker;
+
+  void StartNpuWorker() {
+    if (npu_worker.joinable())
+      return;
+    npu_worker = std::thread([this] {
+      for (;;) {
+        std::function<void()> fn;
+        {
+          std::unique_lock lock(npu_thr_mu);
+          npu_thr_cv.wait(lock, [&] { return npu_thr_stop || npu_thr_busy; });
+          if (npu_thr_stop && !npu_thr_busy)
+            return;
+          fn = std::move(npu_thr_fn);
+        }
+        std::exception_ptr err;
+        try {
+          if (fn)
+            fn();
+        } catch (...) {
+          err = std::current_exception();
+        }
+        {
+          std::lock_guard lock(npu_thr_mu);
+          npu_thr_err = err;
+          npu_thr_busy = false;
+        }
+        npu_thr_cv.notify_all();
+      }
+    });
+  }
+
+  void DispatchNpuAsync(std::function<void()> fn) {
+    StartNpuWorker();
+    {
+      std::lock_guard lock(npu_thr_mu);
+      npu_thr_fn = std::move(fn);
+      npu_thr_err = nullptr;
+      npu_thr_busy = true;
+    }
+    npu_thr_cv.notify_one();
+  }
+
+  std::exception_ptr WaitNpuAsync() {
+    std::unique_lock lock(npu_thr_mu);
+    npu_thr_cv.wait(lock, [&] { return !npu_thr_busy; });
+    return std::exchange(npu_thr_err, nullptr);
+  }
+
+  void StopNpuWorker() {
+    {
+      std::lock_guard lock(npu_thr_mu);
+      npu_thr_stop = true;
+    }
+    npu_thr_cv.notify_all();
+    if (npu_worker.joinable())
+      npu_worker.join();
+  }
+
   // Split prefill vs decode telemetry counters.
   std::atomic<std::uint64_t> total_tokens{0};
   std::atomic<std::uint64_t> npu_calls{0};
@@ -186,6 +254,7 @@ struct EngramGraft::Impl {
     work_cv.notify_all();
     if (worker.joinable())
       worker.join();
+    StopNpuWorker();
     // Unblock any straggler promises if present.
     while (!active_q.empty()) {
       try {
@@ -541,7 +610,8 @@ std::string EngramGraft::CacheKeyDigest() const {
   return impl_->adapter.CacheKeyDigest(impl_->hasher.ManifestSha256(),
                                        impl_->alpha, impl_->adapter.Tau(),
                                        impl_->mode) +
-         (impl_->npu_enabled ? "-npu" : "-hip");
+         (impl_->npu_enabled ? ("-npu" + std::to_string(impl_->npu_min_rows))
+                             : "-hip");
 }
 
 std::unique_ptr<EngramGraft> EngramGraft::CreateFromEnv(hipStream_t stream,
@@ -555,6 +625,11 @@ std::unique_ptr<EngramGraft> EngramGraft::CreateFromEnv(hipStream_t stream,
     const std::string alpha_s = EnvStr("GUFO_ENGRAM_ALPHA");
     if (!alpha_s.empty())
       alpha = std::stof(alpha_s);
+    if (!std::isfinite(alpha)) {
+      if (error)
+        *error = "GUFO_ENGRAM_ALPHA must be finite";
+      return nullptr;
+    }
     const eg::ControlMode mode = ParseMode(EnvStr("GUFO_ENGRAM_MODE"));
     if (alpha == 0.0f || mode == eg::ControlMode::kDisabled)
       return nullptr;
@@ -705,6 +780,7 @@ EngramGraft::Pending EngramGraft::BeginAsync(
   float* k_dst = nullptr;
   float* v_dst = nullptr;
   if (p.used_npu) {
+    p.npu_fallback_e = std::make_shared<std::vector<float>>();
     // Banded streaming on NPU path: never allocate full rows * 6144 * 4 e_fp32!
     // Write directly into the persistent pinned staging buffers (h_k / h_v)
     // whenever no other in-flight Pending holds them, eliminating pageable
@@ -742,7 +818,7 @@ EngramGraft::Pending EngramGraft::BeginAsync(
             ctx_start, rel_pos0, rows, tree_mode, img_token_id, tok_bytes,
             e_ptr = p.used_npu ? nullptr : p.e_fp32.data(),
             v_ptr = p.valid.data(), used_npu = p.used_npu, k_ptr = k_dst,
-            vo_ptr = v_dst]() mutable {
+            vo_ptr = v_dst, fallback_e = p.npu_fallback_e]() mutable {
     const auto is_skipped = [&](std::size_t abs_pos,
                                 std::int32_t tok_id) noexcept {
       if (img_token_id >= 0 && tok_id == img_token_id)
@@ -850,6 +926,7 @@ EngramGraft::Pending EngramGraft::BeginAsync(
 
       prep_band(0, std::min(kNpuBandRows, rows), 0);
 
+      bool npu_failed = false;
       for (int r0 = 0, band_idx = 0; r0 < rows;
            r0 += kNpuBandRows, ++band_idx) {
         const int band = std::min(kNpuBandRows, rows - r0);
@@ -858,24 +935,13 @@ EngramGraft::Pending EngramGraft::BeginAsync(
         const int r_next = r0 + kNpuBandRows;
         const bool has_next = r_next < rows;
 
-        std::exception_ptr prep_err;
-        std::exception_ptr npu_err;
-        std::thread prep_thr;
-        if (has_next) {
-          const int next_band = std::min(kNpuBandRows, rows - r_next);
-          prep_thr = std::thread([&, r_next, next_band, next_slot] {
-            try {
-              prep_band(r_next, next_band, next_slot);
-            } catch (...) {
-              prep_err = std::current_exception();
-            }
-          });
-        }
-
-        try {
+        // Dispatch NPU BfpGemm on dedicated persistent npu_worker so
+        // GatherBatch stays strictly on `worker` (preserving SINGLE_ISSUER
+        // io_uring).
+        const std::uint16_t* x16 =
+            band_bf16[static_cast<std::size_t>(cur_slot)].data();
+        d->DispatchNpuAsync([d, x16, band, r0, k_ptr, vo_ptr] {
           std::lock_guard lock(d->npu_mutex);
-          const std::uint16_t* x16 =
-              band_bf16[static_cast<std::size_t>(cur_slot)].data();
           const std::array<gufo::npu::BfpGemm::Call, 2> calls = {{
               {d->npu_id_k, nullptr, band,
                k_ptr + std::size_t(r0) * eg::kDModel, x16, nullptr},
@@ -883,16 +949,42 @@ EngramGraft::Pending EngramGraft::BeginAsync(
                vo_ptr + std::size_t(r0) * eg::kDModel, x16, nullptr},
           }};
           d->npu_bfp.Run(calls);
-        } catch (...) {
-          npu_err = std::current_exception();
+        });
+
+        std::exception_ptr prep_err;
+        if (has_next) {
+          const int next_band = std::min(kNpuBandRows, rows - r_next);
+          try {
+            prep_band(r_next, next_band, next_slot);
+          } catch (...) {
+            prep_err = std::current_exception();
+          }
         }
 
-        if (prep_thr.joinable())
-          prep_thr.join();
-        if (npu_err)
-          std::rethrow_exception(npu_err);
+        const std::exception_ptr npu_err = d->WaitNpuAsync();
         if (prep_err)
           std::rethrow_exception(prep_err);
+        if (npu_err) {
+          try {
+            std::rethrow_exception(npu_err);
+          } catch (const std::exception& ex) {
+            std::fprintf(stderr,
+                         "[engram-v3] warning: XDNA2 BfpGemm failed (%s); "
+                         "falling back to HIP projection\n",
+                         ex.what());
+          } catch (...) {
+            std::fprintf(stderr,
+                         "[engram-v3] warning: XDNA2 BfpGemm failed; "
+                         "falling back to HIP projection\n");
+          }
+          d->npu_enabled = false;
+          npu_failed = true;
+          break;
+        }
+      }
+      if (npu_failed && fallback_e) {
+        fallback_e->resize(std::size_t(rows) * eg::kDEngram);
+        d->store->GatherBatch(batch_rids, fallback_e->data());
       }
     } else if (e_ptr) {
       d->store->GatherBatch(batch_rids, e_ptr);
@@ -984,6 +1076,13 @@ bool EngramGraft::ApplyAfterLayer0(hipStream_t stream, float* sc_streams,
   if (impl_->h2d_pending && impl_->h2d_done != nullptr) {
     HipCheck(hipEventSynchronize(impl_->h2d_done), "sync engram h2d staging");
     impl_->h2d_pending = false;
+  }
+
+  if (pending.used_npu && pending.npu_fallback_e &&
+      !pending.npu_fallback_e->empty()) {
+    pending.e_fp32 = std::move(*pending.npu_fallback_e);
+    pending.used_npu = false;
+    pending.ReleaseDirectKv();
   }
 
   impl_->EnsureKvCap(stream, rows);
