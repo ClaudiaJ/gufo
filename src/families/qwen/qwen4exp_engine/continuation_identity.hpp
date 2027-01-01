@@ -5,6 +5,7 @@
 #include <string_view>
 #include <vector>
 
+#include "src/families/qwen/qwen4exp_engine/continuation_layout.hpp"
 #include "src/families/qwen/qwen4exp_model/model_traits.hpp"
 
 namespace gufo::models::qwen4exp {
@@ -24,10 +25,12 @@ std::vector<std::uint8_t> Qwen4expCompatibilityIdentity(
     std::string_view artifact_scheme = ext::kGgufIdentityScheme,
     std::string_view draft_scheme = ext::kGgufIdentityScheme,
     std::string_view dflash2_fingerprint = {},
-    std::string_view dflash2_scheme = ext::kGgufIdentityScheme);
+    std::string_view dflash2_scheme = ext::kGgufIdentityScheme,
+    KvCodecSpec kv_codec = {});
 
 std::vector<std::uint8_t> Qwen4expProcessIdentity(
     const void* model, std::uint32_t max_context, bool use_mtp,
-    std::uint32_t max_draft_tokens, std::uint32_t decode_concurrency);
+    std::uint32_t max_draft_tokens, std::uint32_t decode_concurrency,
+    KvCodecSpec kv_codec = {});
 
 }  // namespace gufo::models::qwen4exp

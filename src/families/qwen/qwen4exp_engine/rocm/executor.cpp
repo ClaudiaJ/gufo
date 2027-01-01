@@ -911,6 +911,7 @@ Executor::Need Executor::Count(const DeviceModel& planned,
   counter.counting_ = true;
   counter.model_ = &planned;
   counter.options_ = options;
+  counter.kv_codec_ = ParseKvCodecFromEnv();
   counter.SetWidths(options, nullptr);
   counter.SetRoutes(options);
   hip::CountingSink sink;
@@ -950,6 +951,25 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
   e->model_ = &model;
   e->ngram_ = ngram;
   e->options_ = options;
+  try {
+    e->kv_codec_ = ParseKvCodecFromEnv();
+  } catch (const std::exception& ex) {
+    AssignError(error_msg, ex.what());
+    return nullptr;
+  }
+  if (!e->kv_codec_.IsDefaultF16()) {
+    const std::size_t kv_dim = model.trunk_heads().AttentionKvDim();
+    const std::size_t mtp_dim = model.draft_heads().AttentionKvDim();
+    std::fprintf(stderr,
+                 "[qwen4exp] KV cache codec: trunk=%s (%zu/%zu B/row), "
+                 "mtp=%s (%zu/%zu B/row), pooled_idx=f16\n",
+                 KvCodecName(e->kv_codec_.k, e->kv_codec_.v).c_str(),
+                 KvRowBytes(kv_dim, e->kv_codec_.k),
+                 KvRowBytes(kv_dim, e->kv_codec_.v),
+                 KvCodecName(e->kv_codec_.mtp_k, e->kv_codec_.mtp_v).c_str(),
+                 KvRowBytes(mtp_dim, e->kv_codec_.mtp_k),
+                 KvRowBytes(mtp_dim, e->kv_codec_.mtp_v));
+  }
   e->SetWidths(options, error_msg);
   if (qwen4exp_mmq_init(0) != 0) {
     AssignError(error_msg, "quantized GEMM tier initialization failed");
@@ -1519,8 +1539,8 @@ std::unique_ptr<Session> Executor::CreateSession(core::SessionMode mode,
       l.state = state.data<float>(ids.state);
     } else {
       auto& at = s->attention_[il];
-      at.k_cache = state.data<__half>(ids.k);
-      at.v_cache = state.data<__half>(ids.v);
+      at.k_cache = state.data<std::byte>(ids.k);
+      at.v_cache = state.data<std::byte>(ids.v);
       at.index_k = state.data<float>(ids.index_k);
       at.block_k = state.data<__half>(ids.block_k);
       s->kv_regions_.push_back(state.region(ids.k));
@@ -1537,8 +1557,8 @@ std::unique_ptr<Session> Executor::CreateSession(core::SessionMode mode,
   if (layout.mtp) {
     const auto& ids = *layout.mtp;
     s->mtp_.target_hidden = state.data<float>(layout.mtp_target_hidden);
-    s->mtp_.k_cache = state.data<__half>(ids.k);
-    s->mtp_.v_cache = state.data<__half>(ids.v);
+    s->mtp_.k_cache = state.data<std::byte>(ids.k);
+    s->mtp_.v_cache = state.data<std::byte>(ids.v);
     s->mtp_.index_k = state.data<float>(ids.index_k);
     s->mtp_.block_k = state.data<__half>(ids.block_k);
     s->mtp_.h = state.data<float>(layout.mtp_h);
@@ -2049,7 +2069,8 @@ Executor::SessionStateLayout Executor::DeclareSessionState(
   const MixerHeads& heads = model_->trunk_heads();
   SessionStateLayout layout(kKvTileRows);
   auto& state = layout.state;
-  const std::size_t kv_row = heads.AttentionKvDim() * sizeof(__half);
+  const std::size_t kv_k_row = KvRowBytes(heads.AttentionKvDim(), kv_codec_.k);
+  const std::size_t kv_v_row = KvRowBytes(heads.AttentionKvDim(), kv_codec_.v);
   const std::size_t index_bytes =
       std::size_t{IndexerCapacity(c, options_.max_batch, max_context)} *
       c.indexer_head_dim * sizeof(float);
@@ -2060,10 +2081,10 @@ Executor::SessionStateLayout Executor::DeclareSessionState(
   const gufo::mem::RegionShape pooled{
       .row_bytes = c.indexer_head_dim * sizeof(__half),
       .rows = std::size_t{max_context} / c.compress_ratio + 1};
-  const auto attention = [&](std::size_t row_bytes) {
+  const auto attention = [&](std::size_t k_row_bytes, std::size_t v_row_bytes) {
     SessionStateLayout::Layer ids;
-    ids.k = state.Context({.row_bytes = row_bytes, .rows = max_context});
-    ids.v = state.Context({.row_bytes = row_bytes, .rows = max_context});
+    ids.k = state.Context({.row_bytes = k_row_bytes, .rows = max_context});
+    ids.v = state.Context({.row_bytes = v_row_bytes, .rows = max_context});
     ids.index_k = state.Fixed(index_bytes);
     ids.block_k = state.Whole(pooled);
     return ids;
@@ -2077,7 +2098,7 @@ Executor::SessionStateLayout Executor::DeclareSessionState(
       ids.state = state.Fixed(std::size_t{heads.ssm_v} * heads.ssm_dim *
                               heads.ssm_dim * sizeof(float));
     } else {
-      ids = attention(kv_row);
+      ids = attention(kv_k_row, kv_v_row);
     }
   }
   if (c.ple_layer >= 0)
@@ -2104,8 +2125,9 @@ Executor::SessionStateLayout Executor::DeclareSessionState(
     layout.mtp_target_hidden = state.Fixed(
         std::size_t{std::max(options_.max_speculative, max_copy_rows())} *
         c.HcDim() * sizeof(float));
-    layout.mtp =
-        attention(model_->draft_heads().AttentionKvDim() * sizeof(__half));
+    layout.mtp = attention(
+        KvRowBytes(model_->draft_heads().AttentionKvDim(), kv_codec_.mtp_k),
+        KvRowBytes(model_->draft_heads().AttentionKvDim(), kv_codec_.mtp_v));
     layout.mtp_h = state.Fixed(std::size_t{c.HcDim()} * sizeof(float));
     if (!model_->draft_output().empty()) {
       layout.mtp_draft_rows = state.Fixed(
@@ -2290,7 +2312,7 @@ bool Executor::SetYarnFactor(Session& s, float factor, std::string* error_msg) {
     if (a.k_cache != nullptr && s.position_ != 0)
       RerotateKeys(a.k_cache, a.k_cache, 0, s.position_,
                    model_->trunk_heads().attn_kv, c.head_dim, c.rotary_dim, 1,
-                   c.rope_theta, a.rope, from, to, stream_);
+                   c.rope_theta, a.rope, from, to, stream_, kv_codec_.k);
     if (a.block_k != nullptr && s.blocks_ != 0 && c.compress_ratio != 0)
       RerotateKeys(a.block_k, a.block_k, 0, s.blocks_, 1, c.indexer_head_dim,
                    c.rotary_dim, c.compress_ratio, c.rope_theta, a.rope, from,
@@ -2300,7 +2322,7 @@ bool Executor::SetYarnFactor(Session& s, float factor, std::string* error_msg) {
   if (s.mtp_.k_cache != nullptr && s.mtp_.position != 0)
     RerotateKeys(s.mtp_.k_cache, s.mtp_.k_cache, 0, s.mtp_.position,
                  model_->draft_heads().attn_kv, c.head_dim, c.rotary_dim, 1,
-                 c.rope_theta, mtp_rope, from, to, stream_);
+                 c.rope_theta, mtp_rope, from, to, stream_, kv_codec_.mtp_k);
   if (s.mtp_.block_k != nullptr && s.mtp_.blocks != 0 && c.compress_ratio != 0)
     RerotateKeys(s.mtp_.block_k, s.mtp_.block_k, 0, s.mtp_.blocks, 1,
                  c.indexer_head_dim, c.rotary_dim, c.compress_ratio,
@@ -2319,19 +2341,25 @@ bool Executor::SetYarnFactor(Session& s, float factor, std::string* error_msg) {
   return true;
 }
 
-void Executor::CopyNativeKeys(const Session& s, const __half* rows,
+void Executor::CopyNativeKeys(const Session& s, const void* rows,
                               std::uint32_t first, std::uint32_t count,
                               bool pooled, const qwen::vision::DeviceRope* rope,
-                              __half* destination, hipStream_t stream,
+                              void* destination, hipStream_t stream,
                               bool draft) const {
   const Config& c = config();
   const auto heads = pooled  ? 1U
                      : draft ? model_->draft_heads().attn_kv
                              : model_->trunk_heads().attn_kv;
   const auto dim = pooled ? c.indexer_head_dim : c.head_dim;
-  RerotateKeys(rows + std::size_t{first} * heads * dim, destination, first,
-               count, heads, dim, c.rotary_dim, pooled ? c.compress_ratio : 1,
-               c.rope_theta, rope, s.yarn_rope_, YarnRope{}, stream);
+  const auto codec = pooled  ? quant::kv_codec::RowCodec::kF16
+                     : draft ? kv_codec_.mtp_k
+                             : kv_codec_.k;
+  const std::size_t row_bytes = KvRowBytes(std::size_t{heads} * dim, codec);
+  RerotateKeys(static_cast<const std::byte*>(rows) +
+                   std::size_t{first} * row_bytes,
+               destination, first, count, heads, dim, c.rotary_dim,
+               pooled ? c.compress_ratio : 1, c.rope_theta, rope, s.yarn_rope_,
+               YarnRope{}, stream, codec);
 }
 
 void Executor::AdoptYarnFactor(Session& s, float factor) {

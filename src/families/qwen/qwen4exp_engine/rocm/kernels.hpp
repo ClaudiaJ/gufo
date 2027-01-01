@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "src/families/qwen/hip_common/rope.hpp"
+#include "src/runtime/quant/kv_codec/codec.hpp"
 #include "src/families/qwen/qwen4exp_engine/mtp_sampling.hpp"
 #include "src/families/qwen/qwen4exp_engine/rocm/c11_weights.hpp"
 #include "src/families/qwen/qwen4exp_kernels/hc_mix.hpp"
@@ -825,16 +826,16 @@ struct RawIndexerKeys {
 /// keys (one to eight decode rows). Returns false for unsupported shapes.
 /// With zero query heads, packed contains only K/V and q/gate may be null.
 /// With yarn enabled, applies YaRN with its constants (see rope_scaling.hpp).
-bool PrepareAttention(const float* packed, std::uint32_t stride,
-                      const float* q_gamma, const float* k_gamma, float* q,
-                      float* gate, __half* k_cache, __half* v_cache,
-                      std::uint32_t n_tokens, std::uint32_t heads,
-                      std::uint32_t kv_heads, std::uint32_t d,
-                      std::uint32_t rotary_dim, const std::uint32_t* start_pos,
-                      float theta, float eps, hipStream_t stream,
-                      const qwen::vision::DeviceRope* rope = nullptr,
-                      bool prefill = false, const YarnRope& yarn = {},
-                      RawIndexerKeys keys = {});
+bool PrepareAttention(
+    const float* packed, std::uint32_t stride, const float* q_gamma,
+    const float* k_gamma, float* q, float* gate, void* k_cache, void* v_cache,
+    std::uint32_t n_tokens, std::uint32_t heads, std::uint32_t kv_heads,
+    std::uint32_t d, std::uint32_t rotary_dim, const std::uint32_t* start_pos,
+    float theta, float eps, hipStream_t stream,
+    const qwen::vision::DeviceRope* rope = nullptr, bool prefill = false,
+    const YarnRope& yarn = {}, RawIndexerKeys keys = {},
+    quant::kv_codec::RowCodec k_codec = quant::kv_codec::RowCodec::kF16,
+    quant::kv_codec::RowCodec v_codec = quant::kv_codec::RowCodec::kF16);
 
 /// NEOX partial rotary on x [t][heads][d] at positions start_pos + t.
 /// Positions are read from device memory (`start_pos` points at the
@@ -847,11 +848,12 @@ void Rope(float* x, std::uint32_t n_tokens, std::uint32_t heads,
           const qwen::vision::DeviceRope* rope = nullptr,
           const YarnRope& yarn = {});
 
-/// Stores f32 rows into the f16 cache at positions start_pos + t:
-/// cache[(start_pos + t)][row_dim].
-void StoreKv(const float* src, __half* cache, std::uint32_t n_tokens,
+/// Stores f32 rows into the KV cache at positions start_pos + t:
+/// cache[(start_pos + t)][row_dim] encoded in `codec`.
+void StoreKv(const float* src, void* cache, std::uint32_t n_tokens,
              std::uint32_t row_dim, const std::uint32_t* start_pos,
-             hipStream_t stream);
+             hipStream_t stream,
+             quant::kv_codec::RowCodec codec = quant::kv_codec::RowCodec::kF16);
 /// Stores raw indexer rows in a power-of-two ring of `capacity` rows.
 void StoreRows(const float* src, float* dst, std::uint32_t n_tokens,
                std::uint32_t row_dim, const std::uint32_t* start_pos,
@@ -877,12 +879,13 @@ void PoolIndexerBlocks(const float* raw_keys, const float* gamma,
 /// heads (`head_dim` apart, first `rotary` dimensions rotated split-half)
 /// from the scaling `from` to `to`. Row r of `source` is at rope position
 /// (first_row + r) * pos_stride. `destination` may alias `source`.
-void RerotateKeys(const __half* source, __half* destination,
-                  std::uint32_t first_row, std::uint32_t n_rows,
-                  std::uint32_t heads, std::uint32_t head_dim,
-                  std::uint32_t rotary, std::uint32_t pos_stride, float theta,
-                  const qwen::vision::DeviceRope* rope, const YarnRope& from,
-                  const YarnRope& to, hipStream_t stream);
+void RerotateKeys(
+    const void* source, void* destination, std::uint32_t first_row,
+    std::uint32_t n_rows, std::uint32_t heads, std::uint32_t head_dim,
+    std::uint32_t rotary, std::uint32_t pos_stride, float theta,
+    const qwen::vision::DeviceRope* rope, const YarnRope& from,
+    const YarnRope& to, hipStream_t stream,
+    quant::kv_codec::RowCodec codec = quant::kv_codec::RowCodec::kF16);
 
 /// Per query t (position *start_pos + first_token + t): scores every
 /// complete block below its own tail, keeps the `budget` highest, and
@@ -969,15 +972,18 @@ void SelectBlocksDeep(const float* q, const __half* blocks, std::uint32_t* mask,
 /// Rows seeing at most `dense_extent` keys ignore the mask and sweep densely,
 /// as they do without one; pass the token budget so a row's arithmetic does
 /// not depend on whether its batch crosses the budget.
-void Attention(const float* q, const __half* k_cache, const __half* v_cache,
-               const std::uint32_t* mask, std::uint32_t mask_words, float* out,
-               float* partials, std::uint32_t splits, std::uint32_t n_tokens,
-               const std::uint32_t* start_pos, std::uint32_t heads,
-               std::uint32_t kv_heads, std::uint32_t d, std::uint32_t ratio,
-               hipStream_t stream, std::uint32_t* lists = nullptr,
-               std::uint32_t* counts = nullptr, std::uint32_t list_capacity = 0,
-               std::uint32_t dense_extent = 0, bool lists_ready = false,
-               const float* gate = nullptr, void* gated_q8 = nullptr);
+void Attention(
+    const float* q, const void* k_cache, const void* v_cache,
+    const std::uint32_t* mask, std::uint32_t mask_words, float* out,
+    float* partials, std::uint32_t splits, std::uint32_t n_tokens,
+    const std::uint32_t* start_pos, std::uint32_t heads, std::uint32_t kv_heads,
+    std::uint32_t d, std::uint32_t ratio, hipStream_t stream,
+    std::uint32_t* lists = nullptr, std::uint32_t* counts = nullptr,
+    std::uint32_t list_capacity = 0, std::uint32_t dense_extent = 0,
+    bool lists_ready = false, const float* gate = nullptr,
+    void* gated_q8 = nullptr,
+    quant::kv_codec::RowCodec k_codec = quant::kv_codec::RowCodec::kF16,
+    quant::kv_codec::RowCodec v_codec = quant::kv_codec::RowCodec::kF16);
 
 /// One row of a decode batch's sparse attention: the session it belongs to
 /// and its index among that session's rows, so row `local` of the session is
@@ -990,8 +996,8 @@ struct AttentionBatchRow {
 /// A session's caches for one attention layer and the indexer blocks its
 /// rows complete (PoolIndexerBlocks' first_block, n_tokens and grid bound).
 struct AttentionBatchSession {
-  __half* k_cache;
-  __half* v_cache;
+  void* k_cache;
+  void* v_cache;
   float* ring;
   __half* blocks;
   const std::uint32_t* start_pos;
@@ -1012,13 +1018,14 @@ struct AttentionBatchTable {
 /// results do not depend on the rest of the batch. Unscaled rotary without
 /// vision positions only. PrepareAttentionBatch returns false (nothing
 /// launched) for geometries PrepareAttention would refuse.
-bool PrepareAttentionBatch(const float* packed, std::uint32_t stride,
-                           const float* q_gamma, const float* k_gamma, float* q,
-                           float* gate, std::uint32_t n_rows,
-                           std::uint32_t heads, std::uint32_t kv_heads,
-                           std::uint32_t d, std::uint32_t rotary_dim,
-                           float theta, float eps, AttentionBatchTable table,
-                           hipStream_t stream);
+bool PrepareAttentionBatch(
+    const float* packed, std::uint32_t stride, const float* q_gamma,
+    const float* k_gamma, float* q, float* gate, std::uint32_t n_rows,
+    std::uint32_t heads, std::uint32_t kv_heads, std::uint32_t d,
+    std::uint32_t rotary_dim, float theta, float eps, AttentionBatchTable table,
+    hipStream_t stream,
+    quant::kv_codec::RowCodec k_codec = quant::kv_codec::RowCodec::kF16,
+    quant::kv_codec::RowCodec v_codec = quant::kv_codec::RowCodec::kF16);
 /// StoreRows of each row into its session's indexer ring.
 void StoreRowsBatch(const float* src, std::uint32_t n_rows,
                     std::uint32_t row_dim, std::uint32_t capacity,
@@ -1046,14 +1053,15 @@ void SelectBlocksBatch(const float* q, std::uint32_t* mask, float* scores,
 /// Attention with split partials and compacted lists for each row against
 /// its session's caches (the decode route of Attention). A null `mask`
 /// sweeps every row densely, as Attention does before the token budget.
-void AttentionBatch(const float* q, const std::uint32_t* mask,
-                    std::uint32_t mask_words, float* out, float* partials,
-                    std::uint32_t splits, std::uint32_t n_rows,
-                    std::uint32_t heads, std::uint32_t kv_heads,
-                    std::uint32_t d, std::uint32_t ratio, std::uint32_t* lists,
-                    std::uint32_t* counts, std::uint32_t list_capacity,
-                    std::uint32_t dense_extent, AttentionBatchTable table,
-                    hipStream_t stream);
+void AttentionBatch(
+    const float* q, const std::uint32_t* mask, std::uint32_t mask_words,
+    float* out, float* partials, std::uint32_t splits, std::uint32_t n_rows,
+    std::uint32_t heads, std::uint32_t kv_heads, std::uint32_t d,
+    std::uint32_t ratio, std::uint32_t* lists, std::uint32_t* counts,
+    std::uint32_t list_capacity, std::uint32_t dense_extent,
+    AttentionBatchTable table, hipStream_t stream,
+    quant::kv_codec::RowCodec k_codec = quant::kv_codec::RowCodec::kF16,
+    quant::kv_codec::RowCodec v_codec = quant::kv_codec::RowCodec::kF16);
 
 /// Maximum visible sparse context for this WMMA geometry, or zero when the
 /// geometry is unsupported. Checkpoint planning uses the same dispatch limit.
@@ -1077,14 +1085,14 @@ void AttentionBatch(const float* q, const std::uint32_t* mask,
 /// Session::Feed keeps its own passes there, and the serving runner rounds
 /// pass ends and checkpoints to TextRunnerCapabilities::prefill_alignment
 /// (asserted in TextRunnerPool::Request::Prefill).
-bool WmmaCausalAttention(const float* q, const float* gate,
-                         const __half* k_cache, const __half* v_cache,
-                         const std::uint32_t* mask, std::uint32_t mask_words,
-                         float* out, std::uint32_t n_tokens,
-                         std::uint32_t start_pos, std::uint32_t heads,
-                         std::uint32_t kv_heads, std::uint32_t d,
-                         std::uint32_t ratio, hipStream_t stream,
-                         bool last_only = false);
+bool WmmaCausalAttention(
+    const float* q, const float* gate, const void* k_cache, const void* v_cache,
+    const std::uint32_t* mask, std::uint32_t mask_words, float* out,
+    std::uint32_t n_tokens, std::uint32_t start_pos, std::uint32_t heads,
+    std::uint32_t kv_heads, std::uint32_t d, std::uint32_t ratio,
+    hipStream_t stream, bool last_only = false,
+    quant::kv_codec::RowCodec k_codec = quant::kv_codec::RowCodec::kF16,
+    quant::kv_codec::RowCodec v_codec = quant::kv_codec::RowCodec::kF16);
 
 /// counts[e] = number of (token, slot) pairs routed to expert e.
 void ExpertCounts(const std::int32_t* ids, std::uint32_t* counts,

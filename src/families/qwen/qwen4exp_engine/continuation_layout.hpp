@@ -3,8 +3,10 @@
 
 #include <cstdint>
 #include <gufo/ext/adapter.hpp>
+#include <gufo/ext/experimental/kv_codec.hpp>
 #include <gufo/ext/types.hpp>
 #include <span>
+#include <string>
 #include <vector>
 
 #include "src/families/qwen/qwen4exp_model/config.hpp"
@@ -54,6 +56,46 @@ inline constexpr std::size_t kContinuationMetadataBytes = 160;
 // owns the arithmetic that fills them.
 using ContinuationBackingClass = cache::BackingClass;
 
+/// Per-tensor KV cache codec selection for trunk attention layers and MTP.
+struct KvCodecSpec {
+  quant::kv_codec::RowCodec k{quant::kv_codec::RowCodec::kF16};
+  quant::kv_codec::RowCodec v{quant::kv_codec::RowCodec::kF16};
+  quant::kv_codec::RowCodec mtp_k{quant::kv_codec::RowCodec::kF16};
+  quant::kv_codec::RowCodec mtp_v{quant::kv_codec::RowCodec::kF16};
+
+  [[nodiscard]] bool operator==(const KvCodecSpec&) const = default;
+  [[nodiscard]] bool IsDefaultF16() const noexcept {
+    return k == quant::kv_codec::RowCodec::kF16 &&
+           v == quant::kv_codec::RowCodec::kF16 &&
+           mtp_k == quant::kv_codec::RowCodec::kF16 &&
+           mtp_v == quant::kv_codec::RowCodec::kF16;
+  }
+  [[nodiscard]] bool IsTrunkF16() const noexcept {
+    return k == quant::kv_codec::RowCodec::kF16 &&
+           v == quant::kv_codec::RowCodec::kF16;
+  }
+};
+
+/// Row byte stride for `elements` KV coordinates in `codec`.
+[[nodiscard]] constexpr std::size_t KvRowBytes(
+    std::size_t elements, quant::kv_codec::RowCodec codec) noexcept {
+  switch (codec) {
+    case quant::kv_codec::RowCodec::kF16:
+      return elements * 2U;
+    case quant::kv_codec::RowCodec::kQ8_0:
+      return (elements / quant::kv_codec::kBlockElements) *
+             sizeof(quant::kv_codec::BlockQ8_0);
+    case quant::kv_codec::RowCodec::kQ4_0:
+      return (elements / quant::kv_codec::kBlockElements) *
+             sizeof(quant::kv_codec::BlockQ4_0);
+  }
+  return elements * 2U;
+}
+
+[[nodiscard]] std::string KvCodecName(quant::kv_codec::RowCodec k,
+                                      quant::kv_codec::RowCodec v);
+[[nodiscard]] KvCodecSpec ParseKvCodecFromEnv();
+
 class ContinuationLayout {
 public:
   /// `draft_window_bytes`: a DFlash2 session's cached drafter window
@@ -63,7 +105,11 @@ public:
   ContinuationLayout(const Config&, bool mtp, std::uint32_t context,
                      std::uint32_t kept_rows,
                      std::size_t draft_window_bytes = 0,
-                     std::uint32_t trunk_shards = 1);
+                     std::uint32_t trunk_shards = 1,
+                     KvCodecSpec kv_codec = {});
+  [[nodiscard]] const KvCodecSpec& kv_codec() const noexcept {
+    return kv_codec_;
+  }
   [[nodiscard]] std::span<const ContinuationComponent> Components() const {
     return components_;
   }
@@ -88,6 +134,7 @@ public:
 private:
   std::uint32_t context_, ratio_, raw_capacity_;
   bool mtp_;
+  KvCodecSpec kv_codec_{};
   std::vector<ContinuationComponent> components_;
 };
 

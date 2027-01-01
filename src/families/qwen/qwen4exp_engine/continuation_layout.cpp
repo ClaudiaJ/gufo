@@ -1,13 +1,38 @@
 #include "src/families/qwen/qwen4exp_engine/continuation_layout.hpp"
 
 #include <algorithm>
+#include <cctype>
+#include <cstdlib>
 #include <map>
 #include <stdexcept>
+#include <string>
+#include <string_view>
 
 #include "src/families/qwen/qwen4exp_engine/mtp_policy.hpp"
 
 namespace gufo::models::qwen4exp {
 namespace {
+using quant::kv_codec::RowCodec;
+
+std::pair<RowCodec, RowCodec> ParseKvPair(std::string_view raw,
+                                          const char* env_name) {
+  std::string lower(raw);
+  std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char c) {
+    return static_cast<char>(std::tolower(c));
+  });
+  if (lower.empty() || lower == "f16" || lower == "fp16")
+    return {RowCodec::kF16, RowCodec::kF16};
+  if (lower == "q8_0" || lower == "q8")
+    return {RowCodec::kQ8_0, RowCodec::kQ8_0};
+  if (lower == "q8_0_q4_0" || lower == "q8_q4")
+    return {RowCodec::kQ8_0, RowCodec::kQ4_0};
+  if (lower == "q4_0" || lower == "q4")
+    return {RowCodec::kQ4_0, RowCodec::kQ4_0};
+  throw std::invalid_argument(std::string("qwen4exp: unsupported ") + env_name +
+                              "='" + std::string(raw) +
+                              "' (expected f16, q8_0, q8_0_q4_0, or q4_0)");
+}
+
 bool IsDraft(ContinuationPart part) {
   return part == ContinuationPart::kDraftKey ||
          part == ContinuationPart::kDraftValue ||
@@ -21,12 +46,43 @@ bool IsPool(ContinuationPart part) {
 }
 }  // namespace
 
+std::string KvCodecName(RowCodec k, RowCodec v) {
+  if (k == RowCodec::kF16 && v == RowCodec::kF16)
+    return "f16";
+  if (k == RowCodec::kQ8_0 && v == RowCodec::kQ8_0)
+    return "q8_0";
+  if (k == RowCodec::kQ8_0 && v == RowCodec::kQ4_0)
+    return "q8_0_q4_0";
+  if (k == RowCodec::kQ4_0 && v == RowCodec::kQ4_0)
+    return "q4_0";
+  throw std::invalid_argument("qwen4exp: unsupported KV codec combination");
+}
+
+KvCodecSpec ParseKvCodecFromEnv() {
+  KvCodecSpec spec;
+  if (const char* v = std::getenv("GUFO_KV_CACHE_TYPE"); v && *v) {
+    const auto [kc, vc] = ParseKvPair(v, "GUFO_KV_CACHE_TYPE");
+    spec.k = kc;
+    spec.v = vc;
+    spec.mtp_k = kc;
+    spec.mtp_v = vc;
+  }
+  if (const char* v = std::getenv("GUFO_MTP_KV_CACHE_TYPE"); v && *v) {
+    const auto [kc, vc] = ParseKvPair(v, "GUFO_MTP_KV_CACHE_TYPE");
+    spec.mtp_k = kc;
+    spec.mtp_v = vc;
+  }
+  return spec;
+}
+
 ContinuationLayout::ContinuationLayout(const Config& c, bool mtp,
                                        std::uint32_t context,
                                        std::uint32_t kept_rows,
                                        std::size_t draft_window_bytes,
-                                       std::uint32_t trunk_shards)
-    : context_(context), ratio_(c.compress_ratio), mtp_(mtp) {
+                                       std::uint32_t trunk_shards,
+                                       KvCodecSpec kv_codec)
+    : context_(context), ratio_(c.compress_ratio), mtp_(mtp),
+      kv_codec_(kv_codec) {
   if (!context || context > c.MaxContextLength() || !ratio_ ||
       !c.full_attention_interval || !c.num_layers || !c.AttentionKvDim() ||
       !c.indexer_head_dim || !c.indexer_top_k || !c.ssm_conv_kernel ||
@@ -69,8 +125,8 @@ ContinuationLayout::ContinuationLayout(const Config& c, bool mtp,
       add(ContinuationPart::kRecurrent, 0,
           value_heads * c.ssm_head_dim * c.ssm_head_dim * sizeof(float), layer);
     } else {
-      add(ContinuationPart::kKey, kv_dim * 2, 0, layer);
-      add(ContinuationPart::kValue, kv_dim * 2, 0, layer);
+      add(ContinuationPart::kKey, KvRowBytes(kv_dim, kv_codec_.k), 0, layer);
+      add(ContinuationPart::kValue, KvRowBytes(kv_dim, kv_codec_.v), 0, layer);
       add(ContinuationPart::kPooledKeys, std::size_t{c.indexer_head_dim} * 2, 0,
           layer);
       add(ContinuationPart::kRawKeys, 0,
@@ -82,8 +138,10 @@ ContinuationLayout::ContinuationLayout(const Config& c, bool mtp,
     add(ContinuationPart::kPleHistory, 0,
         std::size_t{c.PleConvHistory()} * c.HcDim() * sizeof(float));
   if (mtp) {
-    add(ContinuationPart::kDraftKey, std::size_t{c.AttentionKvDim()} * 2, 0);
-    add(ContinuationPart::kDraftValue, std::size_t{c.AttentionKvDim()} * 2, 0);
+    add(ContinuationPart::kDraftKey,
+        KvRowBytes(std::size_t{c.AttentionKvDim()}, kv_codec_.mtp_k), 0);
+    add(ContinuationPart::kDraftValue,
+        KvRowBytes(std::size_t{c.AttentionKvDim()}, kv_codec_.mtp_v), 0);
     add(ContinuationPart::kDraftPooledKeys, std::size_t{c.indexer_head_dim} * 2,
         0);
     add(ContinuationPart::kDraftRawKeys, 0,

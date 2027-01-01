@@ -24,7 +24,7 @@ std::vector<std::uint8_t> Qwen4expCompatibilityIdentity(
     std::uint32_t max_draft_tokens, std::uint32_t decode_concurrency,
     std::string_view position_policy, std::string_view artifact_scheme,
     std::string_view draft_scheme, std::string_view dflash2_fingerprint,
-    std::string_view dflash2_scheme) {
+    std::string_view dflash2_scheme, KvCodecSpec kv_codec) {
   if (!IsSha256Hex(artifact_fingerprint)) {
     throw std::invalid_argument(std::string(traits.display_name()) +
                                 " disk cache requires an artifact fingerprint");
@@ -59,6 +59,12 @@ std::vector<std::uint8_t> Qwen4expCompatibilityIdentity(
            << "context_tokens=" << max_context << '\n'
            << "position_policy=" << position_policy << '\n'
            << "adapters=none\n";
+  if (!kv_codec.IsDefaultF16()) {
+    identity << "kv_dtype=" << KvCodecName(kv_codec.k, kv_codec.v) << '\n';
+    if (has_mtp && (kv_codec.mtp_k != kv_codec.k || kv_codec.mtp_v != kv_codec.v))
+      identity << "mtp_kv_dtype=" << KvCodecName(kv_codec.mtp_k, kv_codec.mtp_v)
+               << '\n';
+  }
   if (has_mtp) {
     identity << "draft_backend=qfn-mtp-v1\n"
              << "draft_artifact_id=" << draft_scheme << ':' << mtp_fingerprint
@@ -78,7 +84,8 @@ std::vector<std::uint8_t> Qwen4expCompatibilityIdentity(
 
 std::vector<std::uint8_t> Qwen4expProcessIdentity(
     const void* model, std::uint32_t max_context, bool use_mtp,
-    std::uint32_t max_draft_tokens, std::uint32_t decode_concurrency) {
+    std::uint32_t max_draft_tokens, std::uint32_t decode_concurrency,
+    KvCodecSpec kv_codec) {
   std::ostringstream identity;
   identity << "schema=gufo-process-text-continuation-v1\n"
            << "model_instance=" << model << '\n'
@@ -86,6 +93,12 @@ std::vector<std::uint8_t> Qwen4expProcessIdentity(
            << "mtp=" << use_mtp << '\n'
            << "draft_max_tokens=" << max_draft_tokens << '\n'
            << "draft_cost_concurrency=" << decode_concurrency << '\n';
+  if (!kv_codec.IsDefaultF16()) {
+    identity << "kv_dtype=" << KvCodecName(kv_codec.k, kv_codec.v) << '\n';
+    if (use_mtp && (kv_codec.mtp_k != kv_codec.k || kv_codec.mtp_v != kv_codec.v))
+      identity << "mtp_kv_dtype=" << KvCodecName(kv_codec.mtp_k, kv_codec.mtp_v)
+               << '\n';
+  }
   const auto canonical = identity.str();
   return {canonical.begin(), canonical.end()};
 }

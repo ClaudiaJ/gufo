@@ -301,17 +301,18 @@ public:
     if (!artifact_fingerprint.empty()) {
       // A DFlash2 drafter's identity arrives as the draft fingerprint.
       const bool dflash2 = !use_mtp_ && model_->HasDflash2();
+      const KvCodecSpec kc = ParseKvCodecFromEnv();
       component_identity_ = Qwen4expCompatibilityIdentity(
           model_->traits(), artifact_fingerprint,
           use_mtp_ ? mtp_fingerprint : std::string{}, use_mtp_, max_context_,
           max_draft_tokens_, model_->DecodeConcurrency(),
           models::qwen4exp::RopePositionPolicy(model_->config().rope_scaling),
           artifact_scheme, draft_scheme,
-          dflash2 ? mtp_fingerprint : std::string{}, draft_scheme);
+          dflash2 ? mtp_fingerprint : std::string{}, draft_scheme, kc);
     } else {
       component_identity_ = Qwen4expProcessIdentity(
           model_.get(), max_context_, use_mtp_, max_draft_tokens_,
-          model_->DecodeConcurrency());
+          model_->DecodeConcurrency(), ParseKvCodecFromEnv());
     }
   }
 
