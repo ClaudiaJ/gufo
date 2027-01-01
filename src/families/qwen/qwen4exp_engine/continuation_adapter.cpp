@@ -283,7 +283,8 @@ ContinuationAdapter::ContinuationAdapter(std::shared_ptr<Model> model,
   put(model_->executor_->max_speculative());
   put(model_->PrefillCapacity());
   put(model_->DecodeConcurrency());
-  if (const KvCodecSpec kc = model_->executor_->kv_codec();
+  if (const KvCodecSpec kc = model_->executor_->kv_codec().CanonicalForMtp(
+          mode == core::SessionMode::kSpeculative && model_->HasMtp());
       !kc.IsDefaultF16()) {
     put((static_cast<std::uint32_t>(kc.k)) |
         (static_cast<std::uint32_t>(kc.v) << 8U) |

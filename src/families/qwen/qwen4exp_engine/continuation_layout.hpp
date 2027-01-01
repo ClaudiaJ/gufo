@@ -6,7 +6,9 @@
 #include <gufo/ext/experimental/kv_codec.hpp>
 #include <gufo/ext/types.hpp>
 #include <span>
+#include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "src/families/qwen/qwen4exp_model/config.hpp"
@@ -74,26 +76,44 @@ struct KvCodecSpec {
     return k == quant::kv_codec::RowCodec::kF16 &&
            v == quant::kv_codec::RowCodec::kF16;
   }
+  /// Canonicalizes MTP codec fields when MTP is absent so disk/RAM cache
+  /// identities and snapshot headers do not depend on unused MTP settings.
+  [[nodiscard]] constexpr KvCodecSpec CanonicalForMtp(
+      bool has_mtp) const noexcept {
+    if (has_mtp)
+      return *this;
+    return {k, v, k, v};
+  }
 };
 
 /// Row byte stride for `elements` KV coordinates in `codec`.
+/// Throws std::invalid_argument if a packed codec is used with `elements % 32
+/// != 0`.
 [[nodiscard]] constexpr std::size_t KvRowBytes(
-    std::size_t elements, quant::kv_codec::RowCodec codec) noexcept {
+    std::size_t elements, quant::kv_codec::RowCodec codec) {
   switch (codec) {
     case quant::kv_codec::RowCodec::kF16:
       return elements * 2U;
     case quant::kv_codec::RowCodec::kQ8_0:
+      if (elements % quant::kv_codec::kBlockElements != 0)
+        throw std::invalid_argument(
+            "qwen4exp: q8_0 KV row width must be a multiple of 32");
       return (elements / quant::kv_codec::kBlockElements) *
              sizeof(quant::kv_codec::BlockQ8_0);
     case quant::kv_codec::RowCodec::kQ4_0:
+      if (elements % quant::kv_codec::kBlockElements != 0)
+        throw std::invalid_argument(
+            "qwen4exp: q4_0 KV row width must be a multiple of 32");
       return (elements / quant::kv_codec::kBlockElements) *
              sizeof(quant::kv_codec::BlockQ4_0);
   }
-  return elements * 2U;
+  throw std::invalid_argument("qwen4exp: unknown KV row codec");
 }
 
 [[nodiscard]] std::string KvCodecName(quant::kv_codec::RowCodec k,
                                       quant::kv_codec::RowCodec v);
+[[nodiscard]] KvCodecSpec ParseKvCodec(std::string_view trunk,
+                                       std::string_view mtp = {});
 [[nodiscard]] KvCodecSpec ParseKvCodecFromEnv();
 
 class ContinuationLayout {
@@ -105,8 +125,7 @@ public:
   ContinuationLayout(const Config&, bool mtp, std::uint32_t context,
                      std::uint32_t kept_rows,
                      std::size_t draft_window_bytes = 0,
-                     std::uint32_t trunk_shards = 1,
-                     KvCodecSpec kv_codec = {});
+                     std::uint32_t trunk_shards = 1, KvCodecSpec kv_codec = {});
   [[nodiscard]] const KvCodecSpec& kv_codec() const noexcept {
     return kv_codec_;
   }

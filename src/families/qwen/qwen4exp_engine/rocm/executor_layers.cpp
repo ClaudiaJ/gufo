@@ -2288,11 +2288,11 @@ void Executor::BatchAttention(const DeviceLayer& l, std::uint32_t il,
                       std::size_t{il} * kAttentionBatchSessions};
   const std::uint32_t capacity =
       IndexerCapacity(c, options_.max_batch, max_context);
-  (void)PrepareAttentionBatch(
-      base.qg, l.attn_qkv.rows, l.attn_q_norm.f32(), l.attn_k_norm.f32(),
-      base.q, base.attn_gate, rows, heads.attn, heads.attn_kv, heads.attn_dim,
-      c.rotary_dim, c.rope_theta, c.rms_eps, table, stream_, kv_codec_.k,
-      kv_codec_.v);
+  (void)PrepareAttentionBatch(base.qg, l.attn_qkv.rows, l.attn_q_norm.f32(),
+                              l.attn_k_norm.f32(), base.q, base.attn_gate, rows,
+                              heads.attn, heads.attn_kv, heads.attn_dim,
+                              c.rotary_dim, c.rope_theta, c.rms_eps, table,
+                              stream_, kv_codec_.k, kv_codec_.v);
   (void)SmallGemmWholeRows(l.indexer_k.data, SmallType(l.indexer_k.type),
                            base.mixed, base.ik, rows, l.indexer_k.rows,
                            l.indexer_k.cols, stream_);

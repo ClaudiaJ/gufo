@@ -24,8 +24,7 @@ __device__ __forceinline__ void StoreHead256(void* __restrict__ cache,
   constexpr std::uint32_t kBlocksPerHead = 256U / 32U;
   const std::uint32_t blk = tid >> 5U;
   const std::uint32_t lane = tid & 31U;
-  const std::size_t block_idx =
-      (pos * kv_heads + head) * kBlocksPerHead + blk;
+  const std::size_t block_idx = (pos * kv_heads + head) * kBlocksPerHead + blk;
   if constexpr (Codec == RowCodec::kQ8_0) {
     auto* dst =
         static_cast<gufo::hip::kv_codec::DeviceBlockQ8_0*>(cache) + block_idx;
@@ -159,8 +158,8 @@ __global__ void PrepareAttentionKernel(
         gate[std::size_t(t) * width + head * d + tid] =
             row[head * 2 * d + d + tid];
       } else if constexpr (VCodec == RowCodec::kF16) {
-        static_cast<__half*>(v_cache)[std::size_t(pos) * kv_width + head * d +
-                                      tid] =
+        static_cast<__half*>(
+            v_cache)[std::size_t(pos) * kv_width + head * d + tid] =
             __float2half(row[2 * width + kv_width + head * d + tid]);
       } else {
         StoreHead256<VCodec>(v_cache, std::size_t(pos), kv_heads, head, tid,
@@ -446,7 +445,11 @@ __global__ __launch_bounds__(256) void RerotateQuantKeysKernel(
   __shared__ float buf[256];
   const std::uint32_t r = blockIdx.x, h = blockIdx.y, tid = threadIdx.x;
   const std::uint32_t half = rotary / 2;
-  if (tid < head_dim) {
+  const std::uint32_t kv_heads = row_width / head_dim;
+  const std::uint32_t rotary_blocks = rotary / 32U;
+  const std::uint32_t total_blocks = head_dim / 32U;
+  // Only dequantize and re-quantize rotary blocks [0, rotary_blocks).
+  if (tid < rotary) {
     buf[tid] = __half2float(gufo::hip::kv_codec::DequantizeSingle<Codec>(
         source, static_cast<std::size_t>(r), row_width, h * head_dim + tid));
   }
@@ -476,10 +479,28 @@ __global__ __launch_bounds__(256) void RerotateQuantKeysKernel(
     buf[tid + half] = __fmaf_rn(a, sb, __fmul_rn(b, cb));
   }
   __syncthreads();
-  if (tid < head_dim) {
-    const std::uint32_t kv_heads = row_width / head_dim;
+  if (tid < rotary) {
     StoreHead256<Codec>(destination, static_cast<std::size_t>(r), kv_heads, h,
                         tid, buf[tid]);
+  }
+  // Preserve non-rotary quantized blocks bit-identically without a lossy
+  // dequantize -> requantize round trip (no-op when in-place).
+  if (source != destination) {
+    constexpr std::size_t kBlockBytes =
+        Codec == RowCodec::kQ8_0 ? sizeof(gufo::hip::kv_codec::DeviceBlockQ8_0)
+                                 : sizeof(gufo::hip::kv_codec::DeviceBlockQ4_0);
+    const std::size_t head_base = (static_cast<std::size_t>(r) * kv_heads + h) *
+                                  total_blocks * kBlockBytes;
+    const std::size_t start_byte =
+        static_cast<std::size_t>(rotary_blocks) * kBlockBytes;
+    const std::size_t total_bytes =
+        static_cast<std::size_t>(total_blocks) * kBlockBytes;
+    const auto* src_b = static_cast<const std::uint8_t*>(source) + head_base;
+    auto* dst_b = static_cast<std::uint8_t*>(destination) + head_base;
+    for (std::size_t off = start_byte + tid; off < total_bytes;
+         off += blockDim.x) {
+      dst_b[off] = src_b[off];
+    }
   }
 }
 
@@ -1503,11 +1524,11 @@ __launch_bounds__(256, 2) __global__ void WmmaCausalAttentionKernel(
       const std::uint32_t d8 = (idx % (kHeadDim / 8)) * 8;
       const bool live = key_position < context_end;
       if constexpr (KCodec == RowCodec::kF16) {
-        dst[n] = live ? *reinterpret_cast<const uint4*>(
-                            k_base +
-                            (static_cast<std::size_t>(key_position) * kKvWidth) +
-                            d8)
-                      : make_uint4(0u, 0u, 0u, 0u);
+        dst[n] =
+            live ? *reinterpret_cast<const uint4*>(
+                       k_base +
+                       (static_cast<std::size_t>(key_position) * kKvWidth) + d8)
+                 : make_uint4(0u, 0u, 0u, 0u);
       } else {
         dst[n] = live ? gufo::hip::kv_codec::DequantizeGroup8<KCodec>(
                             k_cache, static_cast<std::size_t>(key_position),
@@ -1992,10 +2013,16 @@ void StoreKv(const float* src, void* cache, std::uint32_t n_tokens,
     hipLaunchKernelGGL(StoreKvKernel, dim3(n_tokens), dim3(kThreads), 0, stream,
                        src, static_cast<__half*>(cache), row_dim, start_pos);
   } else if (codec == RowCodec::kQ8_0) {
+    if (row_dim % 32U != 0)
+      throw std::invalid_argument(
+          "qwen4exp: StoreKv q8_0 requires row_dim divisible by 32");
     hipLaunchKernelGGL(StoreQuantKvKernel<RowCodec::kQ8_0>, dim3(n_tokens),
                        dim3(kThreads), 0, stream, src, cache, row_dim,
                        start_pos);
   } else if (codec == RowCodec::kQ4_0) {
+    if (row_dim % 32U != 0)
+      throw std::invalid_argument(
+          "qwen4exp: StoreKv q4_0 requires row_dim divisible by 32");
     hipLaunchKernelGGL(StoreQuantKvKernel<RowCodec::kQ4_0>, dim3(n_tokens),
                        dim3(kThreads), 0, stream, src, cache, row_dim,
                        start_pos);
@@ -2063,6 +2090,11 @@ void RerotateKeys(const void* source, void* destination,
                          stream, src_h, dst_h, first_row, width, head_dim,
                          rotary, pos_stride, theta, rope, from, to);
     return;
+  }
+  if (head_dim != 256U || rotary % 32U != 0 || rotary > head_dim) {
+    throw std::invalid_argument(
+        "qwen4exp: quantized RerotateKeys requires head_dim == 256 and rotary "
+        "divisible by 32");
   }
   const auto launch_q = [&]<RowCodec C>() {
     if (from.enabled != 0 && to.enabled != 0)
@@ -2168,11 +2200,13 @@ std::uint32_t WmmaCausalAttentionContextLimit(std::uint32_t heads,
 
 template<std::uint32_t kQueryHeads, std::uint32_t kKvHeads = kWmmaKvHeads,
          RowCodec KCodec = RowCodec::kF16, RowCodec VCodec = RowCodec::kF16>
-static void LaunchWmmaCausalAttention(
-    const float* q, const float* gate, const void* k_cache, const void* v_cache,
-    const std::uint32_t* mask, std::uint32_t mask_words, float* out,
-    std::uint32_t n_tokens, std::uint32_t start_pos, hipStream_t stream,
-    bool last_only) {
+static void LaunchWmmaCausalAttention(const float* q, const float* gate,
+                                      const void* k_cache, const void* v_cache,
+                                      const std::uint32_t* mask,
+                                      std::uint32_t mask_words, float* out,
+                                      std::uint32_t n_tokens,
+                                      std::uint32_t start_pos,
+                                      hipStream_t stream, bool last_only) {
   constexpr std::uint32_t kGqa = kQueryHeads / kWmmaKvHeads;
   if (mask != nullptr) {
     constexpr std::uint32_t kPackedQueries = 4;

@@ -17,16 +17,16 @@ using quant::kv_codec::RowCodec;
 std::pair<RowCodec, RowCodec> ParseKvPair(std::string_view raw,
                                           const char* env_name) {
   std::string lower(raw);
-  std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char c) {
-    return static_cast<char>(std::tolower(c));
-  });
-  if (lower.empty() || lower == "f16" || lower == "fp16")
+  std::transform(
+      lower.begin(), lower.end(), lower.begin(),
+      [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+  if (lower.empty() || lower == "f16")
     return {RowCodec::kF16, RowCodec::kF16};
-  if (lower == "q8_0" || lower == "q8")
+  if (lower == "q8_0")
     return {RowCodec::kQ8_0, RowCodec::kQ8_0};
-  if (lower == "q8_0_q4_0" || lower == "q8_q4")
+  if (lower == "q8_0_q4_0")
     return {RowCodec::kQ8_0, RowCodec::kQ4_0};
-  if (lower == "q4_0" || lower == "q4")
+  if (lower == "q4_0")
     return {RowCodec::kQ4_0, RowCodec::kQ4_0};
   throw std::invalid_argument(std::string("qwen4exp: unsupported ") + env_name +
                               "='" + std::string(raw) +
@@ -58,21 +58,28 @@ std::string KvCodecName(RowCodec k, RowCodec v) {
   throw std::invalid_argument("qwen4exp: unsupported KV codec combination");
 }
 
-KvCodecSpec ParseKvCodecFromEnv() {
+KvCodecSpec ParseKvCodec(std::string_view trunk, std::string_view mtp) {
   KvCodecSpec spec;
-  if (const char* v = std::getenv("GUFO_KV_CACHE_TYPE"); v && *v) {
-    const auto [kc, vc] = ParseKvPair(v, "GUFO_KV_CACHE_TYPE");
+  if (!trunk.empty()) {
+    const auto [kc, vc] = ParseKvPair(trunk, "GUFO_KV_CACHE_TYPE");
     spec.k = kc;
     spec.v = vc;
     spec.mtp_k = kc;
     spec.mtp_v = vc;
   }
-  if (const char* v = std::getenv("GUFO_MTP_KV_CACHE_TYPE"); v && *v) {
-    const auto [kc, vc] = ParseKvPair(v, "GUFO_MTP_KV_CACHE_TYPE");
+  if (!mtp.empty()) {
+    const auto [kc, vc] = ParseKvPair(mtp, "GUFO_MTP_KV_CACHE_TYPE");
     spec.mtp_k = kc;
     spec.mtp_v = vc;
   }
   return spec;
+}
+
+KvCodecSpec ParseKvCodecFromEnv() {
+  const char* trunk = std::getenv("GUFO_KV_CACHE_TYPE");
+  const char* mtp = std::getenv("GUFO_MTP_KV_CACHE_TYPE");
+  return ParseKvCodec(trunk ? std::string_view(trunk) : std::string_view{},
+                      mtp ? std::string_view(mtp) : std::string_view{});
 }
 
 ContinuationLayout::ContinuationLayout(const Config& c, bool mtp,
@@ -81,15 +88,18 @@ ContinuationLayout::ContinuationLayout(const Config& c, bool mtp,
                                        std::size_t draft_window_bytes,
                                        std::uint32_t trunk_shards,
                                        KvCodecSpec kv_codec)
-    : context_(context), ratio_(c.compress_ratio), mtp_(mtp),
-      kv_codec_(kv_codec) {
+    : context_(context),
+      ratio_(c.compress_ratio),
+      mtp_(mtp),
+      kv_codec_(kv_codec.CanonicalForMtp(mtp)) {
   if (!context || context > c.MaxContextLength() || !ratio_ ||
       !c.full_attention_interval || !c.num_layers || !c.AttentionKvDim() ||
       !c.indexer_head_dim || !c.indexer_top_k || !c.ssm_conv_kernel ||
       !c.ssm_head_dim || !c.ssm_num_v_heads || !c.HcDim() || !c.vocab_size ||
       (mtp && !kept_rows) || !trunk_shards ||
       c.ssm_num_k_heads % trunk_shards || c.ssm_num_v_heads % trunk_shards ||
-      c.num_kv_heads % trunk_shards)
+      c.num_kv_heads % trunk_shards ||
+      (!kv_codec_.IsDefaultF16() && c.head_dim != 256))
     throw std::invalid_argument("invalid qwen4exp continuation geometry");
   // This rank's trunk heads, as the device model keeps them.
   const std::size_t key_dim =
@@ -194,7 +204,10 @@ std::vector<ContinuationBackingClass> ContinuationLayout::BackingPlan(
   // Private frontiers, rows and tails share the same committed pages. Fixed
   // per-component classes can exhaust private backing while rows remain free.
   // Contiguous page groups retain one payload owner and charge all slack.
-  constexpr std::size_t page = 65536, per_block = 1024, header = 4096;
+  // Quantized KV chunks (136 KiB q8_0, 72 KiB q4_0) use 16 KiB pages to avoid
+  // rounding slack on 64 KiB page boundaries.
+  const std::size_t page = kv_codec_.IsDefaultF16() ? 65536U : 16384U;
+  constexpr std::size_t per_block = 1024, header = 4096;
   const auto budget = ram > (4ULL << 20) ? (ram - (4ULL << 20)) / 10 * 9 : 0;
   if (budget <= header)
     return {};

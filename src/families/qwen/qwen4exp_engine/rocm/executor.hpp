@@ -204,9 +204,9 @@ private:
   };
   struct AttentionState {
     const qwen::vision::DeviceRope* rope{nullptr};
-    void* k_cache{nullptr};   ///< [max_context][kv_row_bytes(k_codec)]
-    void* v_cache{nullptr};   ///< [max_context][kv_row_bytes(v_codec)]
-    float* index_k{nullptr};  ///< [index_capacity_][indexer_dim] raw ring
+    void* k_cache{nullptr};    ///< [max_context][kv_row_bytes(k_codec)]
+    void* v_cache{nullptr};    ///< [max_context][kv_row_bytes(v_codec)]
+    float* index_k{nullptr};   ///< [index_capacity_][indexer_dim] raw ring
     __half* block_k{nullptr};  ///< [max_context/ratio][indexer_dim]
   };
   /// Per-launch values the kernels read from device memory, so a captured
@@ -423,6 +423,8 @@ public:
     /// Wide prefill passes keep the residual as BF16 between their combines
     /// (ModelTraits::bf16_prefill_residual).
     bool bf16_prefill_residual{false};
+    /// KV cache storage codecs for trunk and MTP attention caches.
+    KvCodecSpec kv_codec{};
     /// Reserve a rank vector per verification row in adapter-capable slots.
     bool text_lora{false};
     bool mixed_lora{false};

@@ -10,7 +10,6 @@
 #include <vector>
 
 #include "src/families/qwen/hip_common/rope.hpp"
-#include "src/runtime/quant/kv_codec/codec.hpp"
 #include "src/families/qwen/qwen4exp_engine/mtp_sampling.hpp"
 #include "src/families/qwen/qwen4exp_engine/rocm/c11_weights.hpp"
 #include "src/families/qwen/qwen4exp_kernels/hc_mix.hpp"
@@ -19,6 +18,7 @@
 #include "src/families/qwen/qwen4exp_model/ngram.hpp"
 #include "src/families/qwen/qwen4exp_model/rope_scaling.hpp"
 #include "src/families/qwen/qwen4exp_model/weights.hpp"
+#include "src/runtime/quant/kv_codec/codec.hpp"
 
 /// Model-private HIP launchers for everything outside the quantized GEMM
 /// tier. Activations are row-major float32 [tokens][dim] unless noted; every

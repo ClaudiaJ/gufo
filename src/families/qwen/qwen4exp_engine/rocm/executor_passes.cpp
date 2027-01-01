@@ -1513,8 +1513,14 @@ constexpr std::array<char, 8> SnapshotMagicForCodec(
     const KvCodecSpec& codec) noexcept {
   if (codec.IsDefaultF16())
     return kSnapshotMagic;
-  return {'Q', 'F', 'N', 'K', CodecTag(codec.k), CodecTag(codec.v),
-          CodecTag(codec.mtp_k), CodecTag(codec.mtp_v)};
+  return {'Q',
+          'F',
+          'N',
+          'K',
+          CodecTag(codec.k),
+          CodecTag(codec.v),
+          CodecTag(codec.mtp_k),
+          CodecTag(codec.mtp_v)};
 }
 
 constexpr KvCodecSpec SnapshotCodecFromMagic(
@@ -1535,7 +1541,7 @@ SnapshotHeader MakeSnapshotHeader(const Config& c, const MixerHeads& heads,
                                   bool has_mtp, const Session& session,
                                   const KvCodecSpec& kv_codec) {
   SnapshotHeader h{};
-  h.magic = SnapshotMagicForCodec(kv_codec);
+  h.magic = SnapshotMagicForCodec(kv_codec.CanonicalForMtp(has_mtp));
   h.num_layers = c.num_layers;
   h.full_attention_interval = c.full_attention_interval;
   h.conv_elems = (c.ssm_conv_kernel - 1) * heads.SsmConvChannels();
@@ -1708,9 +1714,9 @@ std::uint64_t Executor::WalkSnapshot(const SnapshotHeader& h,
 
 std::uint64_t Executor::SnapshotBytes(const Session& session,
                                       std::uint32_t hidden_rows) const {
-  SnapshotHeader h = MakeSnapshotHeader(config(), model_->trunk_heads(),
-                                        session.mtp_enabled_, session,
-                                        kv_codec_);
+  SnapshotHeader h =
+      MakeSnapshotHeader(config(), model_->trunk_heads(), session.mtp_enabled_,
+                         session, kv_codec_);
   h.blocks = session.blocks_;
   h.mtp_blocks = session.mtp_.blocks;
   h.mtp_position = session.mtp_.position;
@@ -1742,9 +1748,9 @@ bool Executor::SaveSnapshot(const Session& session, std::uint32_t hidden_rows,
     AssignError(error_msg, "kept trunk rows exceed the position or batch");
     return false;
   }
-  SnapshotHeader h = MakeSnapshotHeader(config(), model_->trunk_heads(),
-                                        session.mtp_enabled_, session,
-                                        kv_codec_);
+  SnapshotHeader h =
+      MakeSnapshotHeader(config(), model_->trunk_heads(), session.mtp_enabled_,
+                         session, kv_codec_);
   h.blocks = session.blocks_;
   h.mtp_blocks = session.mtp_.blocks;
   h.mtp_position = session.mtp_.position;
@@ -1912,9 +1918,9 @@ bool Executor::RestoreSnapshot(Session& session,
   }
   SnapshotHeader h{};
   std::memcpy(&h, payload.data(), sizeof(h));
-  const SnapshotHeader mine = MakeSnapshotHeader(
-      config(), model_->trunk_heads(), session.mtp_enabled_, session,
-      kv_codec_);
+  const SnapshotHeader mine =
+      MakeSnapshotHeader(config(), model_->trunk_heads(), session.mtp_enabled_,
+                         session, kv_codec_);
   if (!SameGeometry(h, mine)) {
     AssignError(error_msg, "snapshot was taken with another model geometry");
     return false;

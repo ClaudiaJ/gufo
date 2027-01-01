@@ -59,11 +59,14 @@ std::vector<std::uint8_t> Qwen4expCompatibilityIdentity(
            << "context_tokens=" << max_context << '\n'
            << "position_policy=" << position_policy << '\n'
            << "adapters=none\n";
-  if (!kv_codec.IsDefaultF16()) {
-    identity << "kv_dtype=" << KvCodecName(kv_codec.k, kv_codec.v) << '\n';
-    if (has_mtp && (kv_codec.mtp_k != kv_codec.k || kv_codec.mtp_v != kv_codec.v))
-      identity << "mtp_kv_dtype=" << KvCodecName(kv_codec.mtp_k, kv_codec.mtp_v)
-               << '\n';
+  const KvCodecSpec canonical_kv = kv_codec.CanonicalForMtp(has_mtp);
+  if (!canonical_kv.IsDefaultF16()) {
+    identity << "kv_dtype=" << KvCodecName(canonical_kv.k, canonical_kv.v)
+             << '\n';
+    if (has_mtp && (canonical_kv.mtp_k != canonical_kv.k ||
+                    canonical_kv.mtp_v != canonical_kv.v))
+      identity << "mtp_kv_dtype="
+               << KvCodecName(canonical_kv.mtp_k, canonical_kv.mtp_v) << '\n';
   }
   if (has_mtp) {
     identity << "draft_backend=qfn-mtp-v1\n"
@@ -93,11 +96,14 @@ std::vector<std::uint8_t> Qwen4expProcessIdentity(
            << "mtp=" << use_mtp << '\n'
            << "draft_max_tokens=" << max_draft_tokens << '\n'
            << "draft_cost_concurrency=" << decode_concurrency << '\n';
-  if (!kv_codec.IsDefaultF16()) {
-    identity << "kv_dtype=" << KvCodecName(kv_codec.k, kv_codec.v) << '\n';
-    if (use_mtp && (kv_codec.mtp_k != kv_codec.k || kv_codec.mtp_v != kv_codec.v))
-      identity << "mtp_kv_dtype=" << KvCodecName(kv_codec.mtp_k, kv_codec.mtp_v)
-               << '\n';
+  const KvCodecSpec canonical_kv = kv_codec.CanonicalForMtp(use_mtp);
+  if (!canonical_kv.IsDefaultF16()) {
+    identity << "kv_dtype=" << KvCodecName(canonical_kv.k, canonical_kv.v)
+             << '\n';
+    if (use_mtp && (canonical_kv.mtp_k != canonical_kv.k ||
+                    canonical_kv.mtp_v != canonical_kv.v))
+      identity << "mtp_kv_dtype="
+               << KvCodecName(canonical_kv.mtp_k, canonical_kv.mtp_v) << '\n';
   }
   const auto canonical = identity.str();
   return {canonical.begin(), canonical.end()};

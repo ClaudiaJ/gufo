@@ -165,6 +165,12 @@ std::shared_ptr<Model> Model::Load(
     return nullptr;
   }
   m->options_ = options;
+  try {
+    m->kv_codec_ = ParseKvCodecFromEnv();
+  } catch (const std::exception& ex) {
+    AssignError(error_msg, ex.what());
+    return nullptr;
+  }
   const bool custom_weights = weights != nullptr;
   m->builtin_traversal_ = !custom_weights && !stages;
   m->source_ = weights ? std::move(weights)
@@ -344,6 +350,7 @@ Model::ExecutorSetup Model::SetUpExecutor() const {
     exec.dflash2_mixed = dflash_->feature() == Dflash2::Feature::kMixedRead;
   }
   exec.bf16_prefill_residual = options_.traits->bf16_prefill_residual();
+  exec.kv_codec = kv_codec_;
   exec.ops = options_.ops;
   exec.text_lora = SupportsTextLora();
   exec.mixed_lora = exec.text_lora && builtin_traversal_ &&

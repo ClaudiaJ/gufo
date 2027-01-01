@@ -298,10 +298,10 @@ public:
     // supply file fingerprints when disk caching is disabled. Its model
     // lifetime is an exact process-local identity; durable caches still
     // require the validated full artifact fingerprints below.
+    const KvCodecSpec kc = model_->kv_codec();
     if (!artifact_fingerprint.empty()) {
       // A DFlash2 drafter's identity arrives as the draft fingerprint.
       const bool dflash2 = !use_mtp_ && model_->HasDflash2();
-      const KvCodecSpec kc = ParseKvCodecFromEnv();
       component_identity_ = Qwen4expCompatibilityIdentity(
           model_->traits(), artifact_fingerprint,
           use_mtp_ ? mtp_fingerprint : std::string{}, use_mtp_, max_context_,
@@ -312,7 +312,7 @@ public:
     } else {
       component_identity_ = Qwen4expProcessIdentity(
           model_.get(), max_context_, use_mtp_, max_draft_tokens_,
-          model_->DecodeConcurrency(), ParseKvCodecFromEnv());
+          model_->DecodeConcurrency(), kc);
     }
   }
 

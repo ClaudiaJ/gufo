@@ -1,5 +1,7 @@
 #include "src/families/qwen/qwen4exp_engine/rocm/executor.hpp"
 
+#include <gufo/ext/host.hpp>
+
 #include "src/families/qwen/qwen4exp_engine/rocm/executor_internal.hpp"
 #include "src/platform/os/module.hpp"
 #include "src/runtime/hip/arch.hpp"
@@ -911,7 +913,7 @@ Executor::Need Executor::Count(const DeviceModel& planned,
   counter.counting_ = true;
   counter.model_ = &planned;
   counter.options_ = options;
-  counter.kv_codec_ = ParseKvCodecFromEnv();
+  counter.kv_codec_ = options.kv_codec;
   counter.SetWidths(options, nullptr);
   counter.SetRoutes(options);
   hip::CountingSink sink;
@@ -951,24 +953,25 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
   e->model_ = &model;
   e->ngram_ = ngram;
   e->options_ = options;
-  try {
-    e->kv_codec_ = ParseKvCodecFromEnv();
-  } catch (const std::exception& ex) {
-    AssignError(error_msg, ex.what());
-    return nullptr;
-  }
+  e->kv_codec_ = options.kv_codec;
   if (!e->kv_codec_.IsDefaultF16()) {
+    if (model.config().head_dim != 256) {
+      AssignError(error_msg,
+                  "qwen4exp: quantized KV cache requires head_dim == 256");
+      return nullptr;
+    }
     const std::size_t kv_dim = model.trunk_heads().AttentionKvDim();
     const std::size_t mtp_dim = model.draft_heads().AttentionKvDim();
-    std::fprintf(stderr,
-                 "[qwen4exp] KV cache codec: trunk=%s (%zu/%zu B/row), "
-                 "mtp=%s (%zu/%zu B/row), pooled_idx=f16\n",
-                 KvCodecName(e->kv_codec_.k, e->kv_codec_.v).c_str(),
-                 KvRowBytes(kv_dim, e->kv_codec_.k),
-                 KvRowBytes(kv_dim, e->kv_codec_.v),
-                 KvCodecName(e->kv_codec_.mtp_k, e->kv_codec_.mtp_v).c_str(),
-                 KvRowBytes(mtp_dim, e->kv_codec_.mtp_k),
-                 KvRowBytes(mtp_dim, e->kv_codec_.mtp_v));
+    server::Logger::Info(
+        "qwen4exp",
+        "KV cache codec: trunk=" + KvCodecName(e->kv_codec_.k, e->kv_codec_.v) +
+            " (" + std::to_string(KvRowBytes(kv_dim, e->kv_codec_.k)) + "/" +
+            std::to_string(KvRowBytes(kv_dim, e->kv_codec_.v)) +
+            " B/row), mtp=" +
+            KvCodecName(e->kv_codec_.mtp_k, e->kv_codec_.mtp_v) + " (" +
+            std::to_string(KvRowBytes(mtp_dim, e->kv_codec_.mtp_k)) + "/" +
+            std::to_string(KvRowBytes(mtp_dim, e->kv_codec_.mtp_v)) +
+            " B/row), pooled_idx=f16");
   }
   e->SetWidths(options, error_msg);
   if (qwen4exp_mmq_init(0) != 0) {
@@ -2355,11 +2358,11 @@ void Executor::CopyNativeKeys(const Session& s, const void* rows,
                      : draft ? kv_codec_.mtp_k
                              : kv_codec_.k;
   const std::size_t row_bytes = KvRowBytes(std::size_t{heads} * dim, codec);
-  RerotateKeys(static_cast<const std::byte*>(rows) +
-                   std::size_t{first} * row_bytes,
-               destination, first, count, heads, dim, c.rotary_dim,
-               pooled ? c.compress_ratio : 1, c.rope_theta, rope, s.yarn_rope_,
-               YarnRope{}, stream, codec);
+  RerotateKeys(
+      static_cast<const std::byte*>(rows) + std::size_t{first} * row_bytes,
+      destination, first, count, heads, dim, c.rotary_dim,
+      pooled ? c.compress_ratio : 1, c.rope_theta, rope, s.yarn_rope_,
+      YarnRope{}, stream, codec);
 }
 
 void Executor::AdoptYarnFactor(Session& s, float factor) {

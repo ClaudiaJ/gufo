@@ -19,6 +19,7 @@
 #include <vector>
 
 #include "src/families/qwen/draft_vocab/draft_vocab.hpp"
+#include "src/families/qwen/qwen4exp_engine/continuation_layout.hpp"
 #include "src/families/qwen/qwen4exp_engine/dflash2.hpp"
 #include "src/families/qwen/qwen4exp_engine/dflash2_policy.hpp"
 #include "src/families/qwen/qwen4exp_engine/hidden_rows.hpp"
@@ -144,6 +145,8 @@ public:
   TpCommunicator() const noexcept {
     return options_.tp_communicator;
   }
+  /// Active KV cache codec selection parsed once during Model::Load.
+  [[nodiscard]] KvCodecSpec kv_codec() const noexcept { return kv_codec_; }
 
   [[nodiscard]] std::unique_ptr<Session> CreateSession(
       core::SessionMode mode, std::uint32_t max_context,
@@ -271,6 +274,7 @@ private:
   explicit Model(const ModelOptions& options);
 
   ModelOptions options_;
+  KvCodecSpec kv_codec_{};
   /// Declared first: the weights, device model and stages borrow from it.
   std::unique_ptr<ext::qwen::qwen4exp::WeightSource> source_;
   /// Outlives executor_, which calls it.
