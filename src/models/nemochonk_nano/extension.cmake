@@ -323,6 +323,20 @@ if(TARGET nemochonk_nano_indexer_test)
     LABELS "gpu;hip;rdna35;nemochonk-nano;nemochonk-nano-gpu")
 endif()
 
+# GPU test: quantized MQA KV cache codecs (f16, q8_0, q8_0_q4_0, q4_0) across
+# StoreKvRows, MqaProjEpilogue, AttentionSplitCombine, Attention, and
+# AttentionPrefill. No model.
+gufo_extension_target(
+  NAME nemochonk_nano_kv_codec_test
+  SOURCES tests/nemochonk_kv_codec_test.cpp
+  LINK_LIBRARIES gufo_nemochonk_nano_hip hip::host
+)
+if(TARGET nemochonk_nano_kv_codec_test)
+  add_test(NAME nemochonk_nano.kv_codec COMMAND nemochonk_nano_kv_codec_test)
+  set_tests_properties(nemochonk_nano.kv_codec PROPERTIES
+    LABELS "gpu;hip;rdna35;nemochonk-nano;nemochonk-nano-gpu")
+endif()
+
 # GPU tool: prefill WMMA GEMMs: row invariance, accuracy against the decode
 # kernels, and speed per weight shape.
 gufo_extension_target(

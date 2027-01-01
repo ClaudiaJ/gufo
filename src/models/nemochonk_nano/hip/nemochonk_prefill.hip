@@ -7,6 +7,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <gufo/ext/experimental/kv_codec_device.hpp>
+#include <stdexcept>
 #include <utility>
 
 #include "src/models/nemochonk_nano/hip/nemochonk_mxfp4_raw.hpp"
@@ -2427,10 +2429,11 @@ __device__ __forceinline__ float ExpNonPositive(float x) {
 ///     over the 64 keys in ascending order, the lo products (lo scaled by
 ///     2^11) in a second accumulator.
 /// out = (O_hi + O_lo / 2048) / l.
-template<bool Split>
+template<bool Split, quant::kv_codec::RowCodec KCodec,
+         quant::kv_codec::RowCodec VCodec>
 __global__ __launch_bounds__(256) void AttentionPrefillKernel(
-    const float* __restrict__ q, int ldq, const __half* __restrict__ kc,
-    const __half* __restrict__ vc, int pos0,
+    const float* __restrict__ q, int ldq, const void* __restrict__ kc,
+    const void* __restrict__ vc, int pos0,
     const std::int32_t* __restrict__ sel,
     const std::int32_t* __restrict__ count, int sel_ld, float* __restrict__ out,
     int ldo) {
@@ -2485,7 +2488,7 @@ __global__ __launch_bounds__(256) void AttentionPrefillKernel(
   // (Split has no registers for that: each block at its start).
   // Padding keys have weight 0 but are the last key's row: the matrix cores'
   // rounding depends on a product's value even when its weight is zero.
-  const UniformBase kr(kc + dh * 128), vr(vc);
+  const UniformBase kr(static_cast<const __half*>(kc) + dh * 128), vr(vc);
   constexpr unsigned kRowBytes = kHeadDim * sizeof(_Float16);
   const int last = sel != nullptr ? sel[static_cast<std::size_t>(t) * sel_ld +
                                         n - 1]
@@ -2516,16 +2519,42 @@ __global__ __launch_bounds__(256) void AttentionPrefillKernel(
   v16h kb[8];
   u4 va[8];
   const auto load_k = [&]() __attribute__((always_inline)) {
-    unsigned o = kn * kRowBytes;
+    if constexpr (KCodec == quant::kv_codec::RowCodec::kF16) {
+      unsigned o = kn * kRowBytes;
 #pragma unroll
-    for (int st = 0; st < 8; ++st)
-      kb[st] = kr.Load<v16h_a16>(o, st * sizeof(v16h));
+      for (int st = 0; st < 8; ++st)
+        kb[st] = kr.Load<v16h_a16>(o, st * sizeof(v16h));
+    } else {
+      static_assert(sizeof(v16h) == 2 * sizeof(uint4));
+#pragma unroll
+      for (int st = 0; st < 8; ++st) {
+        const std::uint32_t d = static_cast<std::uint32_t>(dh * 128 + st * 16);
+        const uint4 pair[2] = {
+            gufo::hip::kv_codec::DequantizeGroup8<KCodec>(
+                kc, static_cast<std::size_t>(kn), kHeadDim, d),
+            gufo::hip::kv_codec::DequantizeGroup8<KCodec>(
+                kc, static_cast<std::size_t>(kn), kHeadDim, d + 8U),
+        };
+        __builtin_memcpy(&kb[st], pair, sizeof(v16h));
+      }
+    }
   };
   const auto load_v = [&]() __attribute__((always_inline)) {
+    if constexpr (VCodec == quant::kv_codec::RowCodec::kF16) {
 #pragma unroll
-    for (int i = 0; i < 8; ++i) {
-      unsigned o = vn[i / 4][i % 4] * kRowBytes + vd * sizeof(_Float16);
-      va[i] = vr.Load<u4>(o);
+      for (int i = 0; i < 8; ++i) {
+        unsigned o = vn[i / 4][i % 4] * kRowBytes + vd * sizeof(_Float16);
+        va[i] = vr.Load<u4>(o);
+      }
+    } else {
+      static_assert(sizeof(u4) == sizeof(uint4));
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        const uint4 qv = gufo::hip::kv_codec::DequantizeGroup8<VCodec>(
+            vc, static_cast<std::size_t>(vn[i / 4][i % 4]), kHeadDim,
+            static_cast<std::uint32_t>(vd));
+        __builtin_memcpy(&va[i], &qv, sizeof(u4));
+      }
     }
   };
   const auto load_block = [&](int b) __attribute__((always_inline)) {
@@ -3209,18 +3238,33 @@ void MoeCombine(hipStream_t s, const float* yslot, const float* weights,
 }
 
 void AttentionPrefill(hipStream_t s, const float* q, int ldq,
-                      const __half* k_cache, const __half* v_cache, int pos0,
+                      const void* k_cache, const void* v_cache, int pos0,
                       int rows, const std::int32_t* sel,
                       const std::int32_t* count, int sel_ld, float* out,
-                      ActPrecision p, int ldo) {
+                      ActPrecision p, int ldo,
+                      quant::kv_codec::RowCodec k_codec,
+                      quant::kv_codec::RowCodec v_codec) {
+  using quant::kv_codec::RowCodec;
   if (rows <= 0)
     return;
-  if (p == ActPrecision::kF16x2)
-    AttentionPrefillKernel<true><<<rows, 256, 0, s>>>(
-        q, ldq, k_cache, v_cache, pos0, sel, count, sel_ld, out, ldo);
+  const auto launch = [&]<RowCodec KC, RowCodec VC>() {
+    if (p == ActPrecision::kF16x2)
+      AttentionPrefillKernel<true, KC, VC><<<rows, 256, 0, s>>>(
+          q, ldq, k_cache, v_cache, pos0, sel, count, sel_ld, out, ldo);
+    else
+      AttentionPrefillKernel<false, KC, VC><<<rows, 256, 0, s>>>(
+          q, ldq, k_cache, v_cache, pos0, sel, count, sel_ld, out, ldo);
+  };
+  if (k_codec == RowCodec::kF16 && v_codec == RowCodec::kF16)
+    launch.template operator()<RowCodec::kF16, RowCodec::kF16>();
+  else if (k_codec == RowCodec::kQ8_0 && v_codec == RowCodec::kQ8_0)
+    launch.template operator()<RowCodec::kQ8_0, RowCodec::kQ8_0>();
+  else if (k_codec == RowCodec::kQ8_0 && v_codec == RowCodec::kQ4_0)
+    launch.template operator()<RowCodec::kQ8_0, RowCodec::kQ4_0>();
+  else if (k_codec == RowCodec::kQ4_0 && v_codec == RowCodec::kQ4_0)
+    launch.template operator()<RowCodec::kQ4_0, RowCodec::kQ4_0>();
   else
-    AttentionPrefillKernel<false><<<rows, 256, 0, s>>>(
-        q, ldq, k_cache, v_cache, pos0, sel, count, sel_ld, out, ldo);
+    throw std::invalid_argument("nemochonk: unsupported KV codec pair");
 }
 
 }  // namespace gufo::models::nemochonk::hipk

@@ -35,6 +35,7 @@
 #include "src/models/nemochonk_nano/nemochonk_batch.hpp"
 #include "src/models/nemochonk_nano/nemochonk_config.hpp"
 #include "src/models/nemochonk_nano/nemochonk_pass_plan.hpp"
+#include "src/models/nemochonk_nano/nemochonk_state_layout.hpp"
 
 namespace gufo::core {
 class GgufReader;
@@ -158,8 +159,8 @@ public:
   [[nodiscard]] bool logits_bounded() const { return logits_bounded_; }
 
   struct Mqa {
-    __half* k{};
-    __half* v{};
+    void* k{};
+    void* v{};
     __half* idx{};
   };
   struct Gdp {
@@ -398,6 +399,7 @@ public:
   void Settle() noexcept;
   [[nodiscard]] const core::GgufReader& reader() const { return *reader_; }
   [[nodiscard]] bool has_mtp() const { return mtp_loaded_; }
+  [[nodiscard]] const KvCodecSpec& kv_codec() const { return kv_codec_; }
   /// Whether the main and the side stream ran concurrently at load.
   [[nodiscard]] bool side_concurrent() const { return side_concurrent_; }
   [[nodiscard]] const core::GgufReader* mtp_reader() const {
@@ -914,6 +916,7 @@ private:
 
   // MTP head (sidecar).
   bool mtp_loaded_{false};
+  KvCodecSpec kv_codec_{};
   std::unique_ptr<core::GgufReader> mtp_reader_;
   DeviceBlock mtp_block_{};
   hipk::Q8Matrix mtp_eh_proj_{};

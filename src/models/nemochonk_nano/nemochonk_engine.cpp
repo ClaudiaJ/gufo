@@ -989,6 +989,17 @@ std::unique_ptr<Engine> Engine::Load(
       throw std::runtime_error(why);
     const TrunkWeights& w = *bound;
     e->config_ = w.config;
+    e->kv_codec_ = ParseKvCodecFromEnv();
+    if (!e->kv_codec_.IsDefaultF16()) {
+      std::fprintf(stderr,
+                   "[nemochonk] KV cache codec: trunk=%s (%zu/%zu B/row), "
+                   "mtp=%s (%zu/%zu B/row), idx=f16 (256 B/row)\n",
+                   KvCodecName(e->kv_codec_.k, e->kv_codec_.v).c_str(),
+                   KvRowBytes(e->kv_codec_.k), KvRowBytes(e->kv_codec_.v),
+                   KvCodecName(e->kv_codec_.mtp_k, e->kv_codec_.mtp_v).c_str(),
+                   KvRowBytes(e->kv_codec_.mtp_k),
+                   KvRowBytes(e->kv_codec_.mtp_v));
+    }
     e->max_context_ = std::min<std::size_t>(
         max_context == 0 ? w.config.context_length : max_context,
         w.config.context_length);
@@ -1521,12 +1532,12 @@ Engine::StateLayout Engine::DeclareState() const {
   StateLayout L;
   using C = Config;
   const std::size_t ctx = max_context_;
+  const std::size_t k_row_bytes = KvRowBytes(kv_codec_.k);
+  const std::size_t v_row_bytes = KvRowBytes(kv_codec_.v);
   for (const auto& b : config_.blocks) {
     if (b.mixer == Mixer::kMqa) {
-      L.k.push_back(
-          L.state.Context({.row_bytes = C::kHeadDim * 2, .rows = ctx}));
-      L.v.push_back(
-          L.state.Context({.row_bytes = C::kHeadDim * 2, .rows = ctx}));
+      L.k.push_back(L.state.Context({.row_bytes = k_row_bytes, .rows = ctx}));
+      L.v.push_back(L.state.Context({.row_bytes = v_row_bytes, .rows = ctx}));
       L.idx.push_back(
           L.state.Context({.row_bytes = C::kIdxDim * 2, .rows = ctx}));
       L.gdp.push_back(0);
@@ -1545,8 +1556,10 @@ Engine::StateLayout Engine::DeclareState() const {
   L.lora_scratch = L.state.Fixed(hip::kLoraScratchBytes);
   L.lora_scratch_side = L.state.Fixed(hip::kLoraScratchBytes);
   if (mtp_loaded_) {
-    L.mtp_k = L.state.Context({.row_bytes = C::kHeadDim * 2, .rows = ctx});
-    L.mtp_v = L.state.Context({.row_bytes = C::kHeadDim * 2, .rows = ctx});
+    L.mtp_k = L.state.Context(
+        {.row_bytes = KvRowBytes(kv_codec_.mtp_k), .rows = ctx});
+    L.mtp_v = L.state.Context(
+        {.row_bytes = KvRowBytes(kv_codec_.mtp_v), .rows = ctx});
     L.mtp_idx = L.state.Context({.row_bytes = C::kIdxDim * 2, .rows = ctx});
     L.h_last = L.state.Fixed(static_cast<std::size_t>(C::kEmbd) * 4);
   }
@@ -1578,7 +1591,8 @@ std::unique_ptr<Session> Engine::NewSession() {
   s->gdp.resize(config_.blocks.size());
   for (std::size_t i = 0; i < config_.blocks.size(); ++i) {
     if (config_.blocks[i].mixer == Mixer::kMqa) {
-      s->mqa[i] = {st.data<__half>(layout.k[i]), st.data<__half>(layout.v[i]),
+      s->mqa[i] = {st.data<std::byte>(layout.k[i]),
+                   st.data<std::byte>(layout.v[i]),
                    st.data<__half>(layout.idx[i])};
       s->regions_.push_back(st.region(layout.k[i]));
       s->regions_.push_back(st.region(layout.v[i]));
@@ -1594,7 +1608,8 @@ std::unique_ptr<Session> Engine::NewSession() {
   s->lora_scratch_side_ = {st.data<float>(layout.lora_scratch_side),
                            hip::kLoraScratchFloats};
   if (mtp_loaded_) {
-    s->mtp = {st.data<__half>(layout.mtp_k), st.data<__half>(layout.mtp_v),
+    s->mtp = {st.data<std::byte>(layout.mtp_k),
+              st.data<std::byte>(layout.mtp_v),
               st.data<__half>(layout.mtp_idx)};
     s->mtp_regions_ = {st.region(layout.mtp_k), st.region(layout.mtp_v),
                        st.region(layout.mtp_idx)};
@@ -1902,22 +1917,24 @@ void Engine::MqaStoreKv(const DeviceBlock& b, Session::Mqa& m, Scratch& sc,
        hipk::Epilogue::kStore);
   }
   ApplyMqaLora(sc, lora, il, xa, rows, with_q);
+  const auto k_codec = il < 0 ? kv_codec_.mtp_k : kv_codec_.k;
+  const auto v_codec = il < 0 ? kv_codec_.mtp_v : kv_codec_.v;
   const int p0 = static_cast<int>(pos0);
   if (!sc.prefill) {
     hipk::MqaProjEpilogue(st, sc.proj, Fused::kMqaRows, Fused::kMqaK,
                           Fused::kMqaV, Fused::kMqaIdxK, m.k, m.v, m.idx, p0,
                           rows, b.idx_k_norm, b.idx_k_norm_b, xa, kLdE,
                           b.idx_q_norm, b.idx_q_norm_b, xq ? sc.xq : nullptr,
-                          config_.ln_eps);
+                          config_.ln_eps, k_codec, v_codec);
     return;
   }
   if (xq)
     hipk::LayerNorm(st, xa, kLdE, b.idx_q_norm, b.idx_q_norm_b, sc.xq, kLdE,
                     C::kEmbd, rows, config_.ln_eps);
-  hipk::StoreF16Rows(st, sc.proj + Fused::kMqaK, Fused::kMqaRows, m.k,
-                     C::kHeadDim, p0, rows);
-  hipk::StoreF16Rows(st, sc.proj + Fused::kMqaV, Fused::kMqaRows, m.v,
-                     C::kHeadDim, p0, rows);
+  hipk::StoreKvRows(st, sc.proj + Fused::kMqaK, Fused::kMqaRows, m.k,
+                    C::kHeadDim, p0, rows, k_codec);
+  hipk::StoreKvRows(st, sc.proj + Fused::kMqaV, Fused::kMqaRows, m.v,
+                    C::kHeadDim, p0, rows, v_codec);
   hipk::LayerNorm(st, sc.proj + Fused::kMqaIdxK, Fused::kMqaRows, b.idx_k_norm,
                   b.idx_k_norm_b, sc.idxk, C::kIdxDim, C::kIdxDim, rows,
                   config_.ln_eps);
@@ -2022,15 +2039,18 @@ void Engine::MqaMixer(const DeviceBlock& b, Session::Mqa& m, Scratch& sc,
     Check(hipStreamWaitEvent(side_, fork_ev_, 0), "experts fork");
     RunExperts(b, sc, rows, add_later, il, lora);
   }
+  const auto k_codec = il < 0 ? kv_codec_.mtp_k : kv_codec_.k;
+  const auto v_codec = il < 0 ? kv_codec_.mtp_v : kv_codec_.v;
   if (sc.prefill)
     hipk::AttentionPrefill(st, sc.proj, Fused::kMqaRows, m.k, m.v, p0, rows,
                            sparse ? sc.sel : nullptr,
                            sparse ? sc.count : nullptr, C::kIdxTopK, sc.o,
-                           kAttentionPrecision, kLdQ);
+                           kAttentionPrecision, kLdQ, k_codec, v_codec);
   else
     hipk::Attention(st, sc.proj, Fused::kMqaRows, m.k, m.v, p0, rows,
                     sparse ? sc.sel : nullptr, sparse ? sc.count : nullptr,
-                    C::kIdxTopK, sc.o, kLdQ, sc.score, sc.tree_mode, waits_);
+                    C::kIdxTopK, sc.o, kLdQ, sc.score, sc.tree_mode, waits_,
+                    k_codec, v_codec);
   Mm(sc, b.mqa_out, sc.o, kLdQ, sc.upd, kLdU, rows, hipk::Epilogue::kStore);
   ApplyLora(sc, lora, BlockSite(il, LoraSlot::kMixerOut), sc.o, false, kLdQ,
             sc.upd, kLdU, rows, st);
@@ -2085,10 +2105,13 @@ void Engine::BatchMixer(const DeviceBlock& b, int il, Scratch& sc, int rows,
     caches.lane[caches.n++] = {m.k, m.v, m.idx, static_cast<int>(L.pos0),
                                L.row0};
   }
+  const auto k_codec = il < 0 ? kv_codec_.mtp_k : kv_codec_.k;
+  const auto v_codec = il < 0 ? kv_codec_.mtp_v : kv_codec_.v;
   hipk::MqaProjEpilogueLanes(
       st, sc.proj, Fused::kMqaRows, Fused::kMqaK, Fused::kMqaV, Fused::kMqaIdxK,
       caches, rows, b.idx_k_norm, b.idx_k_norm_b, sc.xa, kLdE, b.idx_q_norm,
-      b.idx_q_norm_b, any_sparse ? sc.xq : nullptr, config_.ln_eps);
+      b.idx_q_norm_b, any_sparse ? sc.xq : nullptr, config_.ln_eps, k_codec,
+      v_codec);
   if (any_sparse) {
     Mm(sc, b.idx_q_b, sc.xq, C::kEmbd, sc.iq, C::kIdxDim * C::kIdxHeads, rows,
        hipk::Epilogue::kStore);
@@ -2206,7 +2229,8 @@ void Engine::BatchMixer(const DeviceBlock& b, int il, Scratch& sc, int rows,
   // run AttentionSplitCombine; else lane by lane.
   if (!hipk::AttentionSplitCombineLanes(st, sc.proj, Fused::kMqaRows, attn,
                                         sc.sel, sc.count, C::kIdxTopK, sc.o,
-                                        kLdQ, sc.score, waits_)) {
+                                        kLdQ, sc.score, waits_, k_codec,
+                                        v_codec)) {
     for (int l = 0; l < sc.nlanes; ++l) {
       const Lane& L = sc.lanes[l];
       Session::Mqa& m = lane_mqa(L);
@@ -2217,7 +2241,8 @@ void Engine::BatchMixer(const DeviceBlock& b, int il, Scratch& sc, int rows,
                       Fused::kMqaRows, m.k, m.v, p0, L.rows,
                       sparse ? row(sc.sel, L.row0, C::kIdxTopK) : nullptr,
                       sparse ? sc.count + L.row0 : nullptr, C::kIdxTopK,
-                      row(sc.o, L.row0, kLdQ), kLdQ, sc.score, 0, waits_);
+                      row(sc.o, L.row0, kLdQ), kLdQ, sc.score, 0, waits_,
+                      k_codec, v_codec);
     }
   }
   Mm(sc, b.mqa_out, sc.o, kLdQ, sc.upd, kLdU, rows, hipk::Epilogue::kStore);
@@ -3810,7 +3835,8 @@ void Engine::LanesFollow(std::span<const Lane> lanes, std::span<const int> keep,
     hipk::MqaProjEpilogueLanes(
         st, sc.proj, Fused::kMqaRows, Fused::kMqaK, Fused::kMqaV,
         Fused::kMqaIdxK, caches, n, b.idx_k_norm, b.idx_k_norm_b, sc.xa, kLdE,
-        b.idx_q_norm, b.idx_q_norm_b, nullptr, config_.ln_eps);
+        b.idx_q_norm, b.idx_q_norm_b, nullptr, config_.ln_eps, kv_codec_.mtp_k,
+        kv_codec_.mtp_v);
   }
   hipk::CopyRegions(st, hout);
 }
@@ -4092,18 +4118,24 @@ void Engine::AcceptTree(Session& s, int accept_row) {
   const std::size_t src_pos = verify_pos0_ + 3;
   const std::size_t dst_pos = verify_pos0_ + static_cast<std::size_t>(dst_slot);
   hipk::CopyList list;
+  const std::size_t k_row_bytes = KvRowBytes(kv_codec_.k);
+  const std::size_t v_row_bytes = KvRowBytes(kv_codec_.v);
   for (std::size_t il = 0; il < blocks_.size(); ++il) {
     if (blocks_[il].kind.mixer != Mixer::kMqa)
       continue;
     Session::Mqa& m = s.mqa[il];
+    auto* k_bytes = static_cast<std::byte*>(m.k);
+    auto* v_bytes = static_cast<std::byte*>(m.v);
     list.src[list.n] =
-        reinterpret_cast<const float*>(m.k + src_pos * C::kHeadDim);
-    list.dst[list.n] = reinterpret_cast<float*>(m.k + dst_pos * C::kHeadDim);
-    list.floats[list.n++] = static_cast<unsigned>(C::kHeadDim / 2);
+        reinterpret_cast<const float*>(k_bytes + src_pos * k_row_bytes);
+    list.dst[list.n] =
+        reinterpret_cast<float*>(k_bytes + dst_pos * k_row_bytes);
+    list.floats[list.n++] = static_cast<unsigned>(k_row_bytes / sizeof(float));
     list.src[list.n] =
-        reinterpret_cast<const float*>(m.v + src_pos * C::kHeadDim);
-    list.dst[list.n] = reinterpret_cast<float*>(m.v + dst_pos * C::kHeadDim);
-    list.floats[list.n++] = static_cast<unsigned>(C::kHeadDim / 2);
+        reinterpret_cast<const float*>(v_bytes + src_pos * v_row_bytes);
+    list.dst[list.n] =
+        reinterpret_cast<float*>(v_bytes + dst_pos * v_row_bytes);
+    list.floats[list.n++] = static_cast<unsigned>(v_row_bytes / sizeof(float));
     list.src[list.n] =
         reinterpret_cast<const float*>(m.idx + src_pos * C::kIdxDim);
     list.dst[list.n] = reinterpret_cast<float*>(m.idx + dst_pos * C::kIdxDim);

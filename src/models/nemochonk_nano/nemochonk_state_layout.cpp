@@ -2,17 +2,79 @@
 
 #include <hip/hip_runtime.h>
 
+#include <algorithm>
+#include <cctype>
+#include <cstdlib>
 #include <gufo/ext/experimental/device_error.hpp>
 #include <gufo/ext/snapshot_copy.hpp>
 #include <gufo/ext/transfer_pool.hpp>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 
 #include "src/models/nemochonk_nano/nemochonk_engine.hpp"
 
 namespace gufo::models::nemochonk {
+namespace {
 
-StateLayout::StateLayout(const Config& config, bool mtp) : mtp_(mtp) {
+using quant::kv_codec::RowCodec;
+
+std::pair<RowCodec, RowCodec> ParseKvPair(std::string_view raw,
+                                          const char* env_name) {
+  std::string lower(raw);
+  std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char c) {
+    return static_cast<char>(std::tolower(c));
+  });
+  if (lower.empty() || lower == "f16" || lower == "fp16")
+    return {RowCodec::kF16, RowCodec::kF16};
+  if (lower == "q8_0" || lower == "q8")
+    return {RowCodec::kQ8_0, RowCodec::kQ8_0};
+  if (lower == "q8_0_q4_0" || lower == "q8_q4")
+    return {RowCodec::kQ8_0, RowCodec::kQ4_0};
+  if (lower == "q4_0" || lower == "q4")
+    return {RowCodec::kQ4_0, RowCodec::kQ4_0};
+  throw std::invalid_argument(std::string("nemochonk: unsupported ") +
+                              env_name + "='" + std::string(raw) +
+                              "' (expected f16, q8_0, q8_0_q4_0, or q4_0)");
+}
+
+}  // namespace
+
+std::string KvCodecName(RowCodec k, RowCodec v) {
+  if (k == RowCodec::kF16 && v == RowCodec::kF16)
+    return "f16";
+  if (k == RowCodec::kQ8_0 && v == RowCodec::kQ8_0)
+    return "q8_0";
+  if (k == RowCodec::kQ8_0 && v == RowCodec::kQ4_0)
+    return "q8_0_q4_0";
+  if (k == RowCodec::kQ4_0 && v == RowCodec::kQ4_0)
+    return "q4_0";
+  throw std::invalid_argument("nemochonk: unsupported KV codec combination");
+}
+
+KvCodecSpec ParseKvCodecFromEnv() {
+  KvCodecSpec spec;
+  if (const char* v = std::getenv("GUFO_KV_CACHE_TYPE"); v && *v) {
+    const auto [kc, vc] = ParseKvPair(v, "GUFO_KV_CACHE_TYPE");
+    spec.k = kc;
+    spec.v = vc;
+    spec.mtp_k = kc;
+    spec.mtp_v = vc;
+  }
+  if (const char* v = std::getenv("GUFO_MTP_KV_CACHE_TYPE"); v && *v) {
+    const auto [kc, vc] = ParseKvPair(v, "GUFO_MTP_KV_CACHE_TYPE");
+    spec.mtp_k = kc;
+    spec.mtp_v = vc;
+  }
+  return spec;
+}
+
+StateLayout::StateLayout(const Config& config, bool mtp, KvCodecSpec kv_codec)
+    : mtp_(mtp), kv_codec_(kv_codec) {
+  const std::size_t k_bytes = KvRowBytes(kv_codec_.k);
+  const std::size_t v_bytes = KvRowBytes(kv_codec_.v);
+  const std::size_t mtp_k_bytes = KvRowBytes(kv_codec_.mtp_k);
+  const std::size_t mtp_v_bytes = KvRowBytes(kv_codec_.mtp_v);
   const auto add = [&](Part part, cache::ComponentKind kind, std::size_t row,
                        std::size_t state, std::uint32_t block,
                        std::uint32_t mqa) {
@@ -34,15 +96,15 @@ StateLayout::StateLayout(const Config& config, bool mtp) : mtp_(mtp) {
       add(Part::kGdpConv, K::kPrivateState, 0, kGdpConvBytes, b, 0);
       ++gdp_blocks_;
     } else {
-      add(Part::kKey, K::kAppendRows, kKvRowBytes, 0, b, mqa_blocks_);
-      add(Part::kValue, K::kAppendRows, kKvRowBytes, 0, b, mqa_blocks_);
+      add(Part::kKey, K::kAppendRows, k_bytes, 0, b, mqa_blocks_);
+      add(Part::kValue, K::kAppendRows, v_bytes, 0, b, mqa_blocks_);
       add(Part::kIndexKey, K::kAppendRows, kIdxRowBytes, 0, b, mqa_blocks_);
       ++mqa_blocks_;
     }
   }
   if (mtp) {
-    add(Part::kMtpKey, K::kAppendRows, kKvRowBytes, 0, 0, 0);
-    add(Part::kMtpValue, K::kAppendRows, kKvRowBytes, 0, 0, 0);
+    add(Part::kMtpKey, K::kAppendRows, mtp_k_bytes, 0, 0, 0);
+    add(Part::kMtpValue, K::kAppendRows, mtp_v_bytes, 0, 0, 0);
     add(Part::kMtpIndexKey, K::kAppendRows, kIdxRowBytes, 0, 0, 0);
     add(Part::kMtpHidden, K::kPrivateState, 0, kHiddenBytes, 0, 0);
   }
@@ -156,10 +218,10 @@ RowStream Rows(const Session& s, const std::vector<Session::Mqa>& mqa,
     throw std::invalid_argument("nemochonk: no MQA block for the component");
   switch (c.part) {
     case Part::kMtpKey:
-      return {reinterpret_cast<std::byte*>(s.mtp.k), kKvRowBytes,
+      return {reinterpret_cast<std::byte*>(s.mtp.k), c.descriptor.row_bytes,
               s.mtp_regions().empty() ? nullptr : s.mtp_regions()[0].get()};
     case Part::kMtpValue:
-      return {reinterpret_cast<std::byte*>(s.mtp.v), kKvRowBytes,
+      return {reinterpret_cast<std::byte*>(s.mtp.v), c.descriptor.row_bytes,
               s.mtp_regions().size() < 2 ? nullptr : s.mtp_regions()[1].get()};
     case Part::kMtpIndexKey:
       return {reinterpret_cast<std::byte*>(s.mtp.idx), kIdxRowBytes,
@@ -171,10 +233,10 @@ RowStream Rows(const Session& s, const std::vector<Session::Mqa>& mqa,
   const std::size_t r = std::size_t{c.mqa} * 3;
   switch (c.part) {
     case Part::kKey:
-      return {reinterpret_cast<std::byte*>(m.k), kKvRowBytes,
+      return {reinterpret_cast<std::byte*>(m.k), c.descriptor.row_bytes,
               r < regions.size() ? regions[r].get() : nullptr};
     case Part::kValue:
-      return {reinterpret_cast<std::byte*>(m.v), kKvRowBytes,
+      return {reinterpret_cast<std::byte*>(m.v), c.descriptor.row_bytes,
               r + 1 < regions.size() ? regions[r + 1].get() : nullptr};
     case Part::kIndexKey:
       return {reinterpret_cast<std::byte*>(m.idx), kIdxRowBytes,

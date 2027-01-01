@@ -5,6 +5,7 @@
 
 #include <cfloat>
 #include <cmath>
+#include <gufo/ext/experimental/kv_codec_device.hpp>
 #include <stdexcept>
 
 #include "src/models/nemochonk_nano/hip/nemochonk_kernels.hpp"
@@ -2129,9 +2130,10 @@ __global__ __launch_bounds__(kTopKThreads) void TopKCandKernel(
 
 /// grid (heads, rows), 256 threads: scores of the token's keys in LDS, a
 /// softmax, then thread d sums p_j v_j[d] over the keys in order.
+template<quant::kv_codec::RowCodec KCodec, quant::kv_codec::RowCodec VCodec>
 __global__ __launch_bounds__(256) void AttentionKernel(
-    const float* __restrict__ q, int ldq, const __half* __restrict__ kc,
-    const __half* __restrict__ vc, int pos0,
+    const float* __restrict__ q, int ldq, const void* __restrict__ kc,
+    const void* __restrict__ vc, int pos0,
     const std::int32_t* __restrict__ sel,
     const std::int32_t* __restrict__ count, int sel_ld, float* __restrict__ out,
     int ldo) {
@@ -2155,8 +2157,9 @@ __global__ __launch_bounds__(256) void AttentionKernel(
     for (int u = 0; u < kQkKeys; ++u) {
       const int j = min(j0 + 8 * u, n - 1);
       const int key = ids != nullptr ? ids[j] : j;
-      kv[u] = *reinterpret_cast<const uint4*>(
-          kc + static_cast<std::size_t>(key) * kHeadDim + lane * 8);
+      kv[u] = gufo::hip::kv_codec::DequantizeGroup8<KCodec>(
+          kc, static_cast<std::size_t>(key), kHeadDim,
+          static_cast<std::uint32_t>(lane * 8));
     }
 #pragma unroll
     for (int u = 0; u < kQkKeys; ++u) {
@@ -2204,7 +2207,9 @@ __global__ __launch_bounds__(256) void AttentionKernel(
 #pragma unroll
     for (int u = 0; u < kPvKeys; ++u) {
       const int key = ids != nullptr ? ids[j + u] : j + u;
-      v[u] = vc[static_cast<std::size_t>(key) * kHeadDim + dd];
+      v[u] = gufo::hip::kv_codec::DequantizeSingle<VCodec>(
+          vc, static_cast<std::size_t>(key), kHeadDim,
+          static_cast<std::uint32_t>(dd));
     }
 #pragma unroll
     for (int u = 0; u < kPvKeys; ++u)
@@ -2212,11 +2217,33 @@ __global__ __launch_bounds__(256) void AttentionKernel(
   }
   for (; j < n; ++j) {
     const int key = ids != nullptr ? ids[j] : j;
-    acc = fmaf(p[j],
-               __half2float(vc[static_cast<std::size_t>(key) * kHeadDim + dd]),
-               acc);
+    acc = fmaf(
+        p[j],
+        __half2float(gufo::hip::kv_codec::DequantizeSingle<VCodec>(
+            vc, static_cast<std::size_t>(key), kHeadDim,
+            static_cast<std::uint32_t>(dd))),
+        acc);
   }
   out[static_cast<std::size_t>(t) * ldo + h * kHeadDim + dd] = acc * inv;
+}
+
+template<quant::kv_codec::RowCodec Codec>
+__global__ __launch_bounds__(256) void StoreQuantKvRowsKernel(
+    const float* __restrict__ x, int ldx, void* __restrict__ cache, int pos0) {
+  const int t = blockIdx.x;
+  const int blk = threadIdx.x / 32;
+  const int lane = threadIdx.x % 32;
+  const float val = x[static_cast<std::size_t>(t) * ldx + threadIdx.x];
+  const std::size_t row = static_cast<std::size_t>(pos0 + t);
+  if constexpr (Codec == quant::kv_codec::RowCodec::kQ8_0) {
+    auto* dst = static_cast<gufo::hip::kv_codec::DeviceBlockQ8_0*>(cache) +
+                row * (kHeadDim / 32) + blk;
+    gufo::hip::kv_codec::StoreBlockQ8Wave32(val, lane, dst);
+  } else {
+    auto* dst = static_cast<gufo::hip::kv_codec::DeviceBlockQ4_0*>(cache) +
+                row * (kHeadDim / 32) + blk;
+    gufo::hip::kv_codec::StoreBlockQ4Wave32(val, lane, dst);
+  }
 }
 
 // ---- MoE -------------------------------------------------------------------
@@ -3702,6 +3729,30 @@ void StoreF16Rows(hipStream_t s, const float* x, int ldx, __half* cache,
                                                       total);
 }
 
+void StoreKvRows(hipStream_t s, const float* x, int ldx, void* cache, int dim,
+                 int pos0, int rows, quant::kv_codec::RowCodec codec) {
+  using quant::kv_codec::RowCodec;
+  if (rows <= 0)
+    return;
+  if (codec == RowCodec::kF16) {
+    StoreF16Rows(s, x, ldx, static_cast<__half*>(cache), dim, pos0, rows);
+    return;
+  }
+  if (dim != kHeadDim)
+    throw std::invalid_argument("nemochonk: quantized KV store requires dim=256");
+  if (codec == RowCodec::kQ8_0) {
+    StoreQuantKvRowsKernel<RowCodec::kQ8_0><<<rows, 256, 0, s>>>(x, ldx, cache,
+                                                                 pos0);
+    return;
+  }
+  if (codec == RowCodec::kQ4_0) {
+    StoreQuantKvRowsKernel<RowCodec::kQ4_0><<<rows, 256, 0, s>>>(x, ldx, cache,
+                                                                 pos0);
+    return;
+  }
+  throw std::invalid_argument("nemochonk: unsupported KV store codec");
+}
+
 void IndexerScores(hipStream_t s, const float* q, const float* w, float w_scale,
                    const __half* keys, int n_kv, int pos0, int rows,
                    float* score, int ld, int tree_mode) {
@@ -3883,22 +3934,37 @@ bool IndexerTopKDecodeFiltered(hipStream_t s, const float* q, const float* w,
   return h_ov == 0u;
 }
 
-void Attention(hipStream_t s, const float* q, int ldq, const __half* k_cache,
-               const __half* v_cache, int pos0, int rows,
+void Attention(hipStream_t s, const float* q, int ldq, const void* k_cache,
+               const void* v_cache, int pos0, int rows,
                const std::int32_t* sel, const std::int32_t* count, int sel_ld,
                float* out, int ldo, float* scratch, int tree_mode,
-               const WaitBound& waits) {
+               const WaitBound& waits, quant::kv_codec::RowCodec k_codec,
+               quant::kv_codec::RowCodec v_codec) {
+  using quant::kv_codec::RowCodec;
   if (rows <= 0)
     return;
   // One kernel at every decode position: a row's bits must not depend on the
   // rows it runs with, so nothing here may choose by pos0 + rows.
   if (AttentionSplitCombine(s, q, ldq, k_cache, v_cache, pos0, rows, sel, count,
-                            sel_ld, out, ldo, scratch, tree_mode, waits))
+                            sel_ld, out, ldo, scratch, tree_mode, waits,
+                            k_codec, v_codec))
     return;
   if (tree_mode != 0)
     throw std::logic_error("nemochonk: tree rows outside the split attention");
-  AttentionKernel<<<dim3(kHeads, rows), 256, 0, s>>>(
-      q, ldq, k_cache, v_cache, pos0, sel, count, sel_ld, out, ldo);
+  const auto launch = [&]<RowCodec KC, RowCodec VC>() {
+    AttentionKernel<KC, VC><<<dim3(kHeads, rows), 256, 0, s>>>(
+        q, ldq, k_cache, v_cache, pos0, sel, count, sel_ld, out, ldo);
+  };
+  if (k_codec == RowCodec::kF16 && v_codec == RowCodec::kF16)
+    launch.template operator()<RowCodec::kF16, RowCodec::kF16>();
+  else if (k_codec == RowCodec::kQ8_0 && v_codec == RowCodec::kQ8_0)
+    launch.template operator()<RowCodec::kQ8_0, RowCodec::kQ8_0>();
+  else if (k_codec == RowCodec::kQ8_0 && v_codec == RowCodec::kQ4_0)
+    launch.template operator()<RowCodec::kQ8_0, RowCodec::kQ4_0>();
+  else if (k_codec == RowCodec::kQ4_0 && v_codec == RowCodec::kQ4_0)
+    launch.template operator()<RowCodec::kQ4_0, RowCodec::kQ4_0>();
+  else
+    throw std::invalid_argument("nemochonk: unsupported KV codec pair");
 }
 
 void RouterSelect(hipStream_t s, const float* logits, const float* bias,

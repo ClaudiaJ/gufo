@@ -1639,7 +1639,8 @@ cache::Identity BuildIdentity(const g::TextRunnerOptions& options,
   for (const auto& m : tokenizer.merges)
     feed(m);
   feed(tokenizer.chat_template);
-  const StateLayout layout(engine.config(), engine.has_mtp());
+  const StateLayout layout(engine.config(), engine.has_mtp(),
+                           engine.kv_codec());
   // The MTP head's rows are cached state: name the sidecar like the trunk.
   std::string speculative = "none";
   if (const auto* mtp = engine.mtp_reader()) {
@@ -1659,11 +1660,15 @@ cache::Identity BuildIdentity(const g::TextRunnerOptions& options,
   else
     id << "artifact_id=process:" << options.model_path << ':'
        << static_cast<const void*>(&engine) << '\n';
+  const KvCodecSpec kc = engine.kv_codec();
   id << "tokenizer_template_sha256=" << hasher.FinishHex() << '\n'
      << "template_impl=nemochonk-cpp-renderer-v1\n"
      << "state_abi=" << kStateAbi << '\n'
      << "layout_version=" << kStateLayoutVersion << '\n'
-     << "kv_dtype=f16\nindexer_dtype=f16\ngdp_state_dtype=f32\n"
+     << "kv_dtype=" << KvCodecName(kc.k, kc.v) << '\n';
+  if (engine.has_mtp() && (kc.mtp_k != kc.k || kc.mtp_v != kc.v))
+    id << "mtp_kv_dtype=" << KvCodecName(kc.mtp_k, kc.mtp_v) << '\n';
+  id << "indexer_dtype=f16\ngdp_state_dtype=f32\n"
      << "conv_dtype=f32\nlogits_dtype=f32\nlogits_vocab=" << Config::kVocab
      << '\n'
      << "blocks=" << engine.config().blocks.size()

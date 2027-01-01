@@ -48,6 +48,19 @@ static_assert(sizeof(DeviceBlockQ4_0) == sizeof(quant::kv_codec::BlockQ4_0));
   return static_cast<std::size_t>(elements / 32U) * sizeof(DeviceBlockQ4_0);
 }
 
+[[nodiscard]] constexpr std::size_t RowBytesForCodec(
+    std::uint32_t elements, quant::kv_codec::RowCodec codec) noexcept {
+  switch (codec) {
+    case quant::kv_codec::RowCodec::kF16:
+      return static_cast<std::size_t>(elements) * sizeof(__half);
+    case quant::kv_codec::RowCodec::kQ8_0:
+      return Q8RowBytes(elements);
+    case quant::kv_codec::RowCodec::kQ4_0:
+      return Q4RowBytes(elements);
+  }
+  return static_cast<std::size_t>(elements) * sizeof(__half);
+}
+
 /// Computes the unrounded binary32 q8_0 scale for a block with absmax `amax`.
 [[nodiscard]] __host__ __device__ inline float Q8Scale(float amax) noexcept {
   const float capped = amax < kMaxFiniteHalf ? amax : kMaxFiniteHalf;
@@ -137,6 +150,71 @@ static_assert(sizeof(DeviceBlockQ4_0) == sizeof(quant::kv_codec::BlockQ4_0));
   uint4 packed;
   __builtin_memcpy(&packed, out, sizeof(packed));
   return packed;
+}
+
+/// Reconstructs one element at `offset` (`0..31`) from a q8_0 block as
+/// binary16.
+[[nodiscard]] __host__ __device__ inline __half DequantizeQ8Single(
+    const DeviceBlockQ8_0* block, std::uint32_t offset) noexcept {
+  return __float2half(static_cast<float>(block->values[offset]) *
+                      __half2float(block->scale));
+}
+
+/// Reconstructs one element at `offset` (`0..31`) from a q4_0 block as
+/// binary16.
+[[nodiscard]] __host__ __device__ inline __half DequantizeQ4Single(
+    const DeviceBlockQ4_0* block, std::uint32_t offset) noexcept {
+  const bool high_half = offset >= 16U;
+  const std::uint32_t byte_idx = high_half ? (offset - 16U) : offset;
+  const std::uint32_t shift = high_half ? 4U : 0U;
+  const std::uint32_t nibble =
+      (static_cast<std::uint32_t>(block->values[byte_idx]) >> shift) & 0xFU;
+  return __float2half(static_cast<float>(static_cast<int>(nibble) - 8) *
+                      __half2float(block->scale));
+}
+
+/// Reconstructs 8 packed binary16 elements at `(row, elem_offset)` (where
+/// `elem_offset` is a multiple of 8 and `head_dim` is a multiple of 32).
+template<quant::kv_codec::RowCodec Codec>
+[[nodiscard]] __host__ __device__ inline uint4 DequantizeGroup8(
+    const void* base, std::size_t row, std::uint32_t head_dim,
+    std::uint32_t elem_offset) noexcept {
+  if constexpr (Codec == quant::kv_codec::RowCodec::kF16) {
+    const auto* p = static_cast<const __half*>(base) + row * head_dim +
+                    elem_offset;
+    return *reinterpret_cast<const uint4*>(p);
+  } else if constexpr (Codec == quant::kv_codec::RowCodec::kQ8_0) {
+    const std::size_t blocks_per_row = head_dim / 32U;
+    const auto* blk = static_cast<const DeviceBlockQ8_0*>(base) +
+                      row * blocks_per_row + (elem_offset / 32U);
+    return DequantizeQ8Group8(blk, elem_offset & 31U);
+  } else {
+    const std::size_t blocks_per_row = head_dim / 32U;
+    const auto* blk = static_cast<const DeviceBlockQ4_0*>(base) +
+                      row * blocks_per_row + (elem_offset / 32U);
+    return DequantizeQ4Group8(blk, elem_offset & 31U);
+  }
+}
+
+/// Reconstructs one binary16 element at `(row, elem)` (`head_dim` a multiple
+/// of 32).
+template<quant::kv_codec::RowCodec Codec>
+[[nodiscard]] __host__ __device__ inline __half DequantizeSingle(
+    const void* base, std::size_t row, std::uint32_t head_dim,
+    std::uint32_t elem) noexcept {
+  if constexpr (Codec == quant::kv_codec::RowCodec::kF16) {
+    return static_cast<const __half*>(base)[row * head_dim + elem];
+  } else if constexpr (Codec == quant::kv_codec::RowCodec::kQ8_0) {
+    const std::size_t blocks_per_row = head_dim / 32U;
+    const auto* blk = static_cast<const DeviceBlockQ8_0*>(base) +
+                      row * blocks_per_row + (elem / 32U);
+    return DequantizeQ8Single(blk, elem & 31U);
+  } else {
+    const std::size_t blocks_per_row = head_dim / 32U;
+    const auto* blk = static_cast<const DeviceBlockQ4_0*>(base) +
+                      row * blocks_per_row + (elem / 32U);
+    return DequantizeQ4Single(blk, elem & 31U);
+  }
 }
 
 #if defined(__HIPCC__)

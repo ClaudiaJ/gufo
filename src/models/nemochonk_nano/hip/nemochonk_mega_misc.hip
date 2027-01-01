@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <gufo/ext/experimental/kv_codec_device.hpp>
 #include <stdexcept>
 
 #include "src/models/nemochonk_nano/hip/nemochonk_load_once.hpp"
@@ -276,23 +277,45 @@ __global__ __launch_bounds__(256) void MtpOutputKernel(
 
 constexpr int kEmbd = 3072, kIdxDim = 128, kMqaHeadDim = 256;
 
+template<quant::kv_codec::RowCodec Codec>
+__device__ __forceinline__ void StoreMqaRow256(void* __restrict__ cache,
+                                               std::size_t p,
+                                               const float* __restrict__ src) {
+  if constexpr (Codec == quant::kv_codec::RowCodec::kF16) {
+    const int i = threadIdx.x;
+    static_cast<__half*>(cache)[p * kMqaHeadDim + i] = __float2half_rn(src[i]);
+  } else if constexpr (Codec == quant::kv_codec::RowCodec::kQ8_0) {
+    const int blk = threadIdx.x / 32;
+    const int lane = threadIdx.x % 32;
+    auto* dst = static_cast<gufo::hip::kv_codec::DeviceBlockQ8_0*>(cache) +
+                p * (kMqaHeadDim / 32) + blk;
+    gufo::hip::kv_codec::StoreBlockQ8Wave32(src[threadIdx.x], lane, dst);
+  } else {
+    const int blk = threadIdx.x / 32;
+    const int lane = threadIdx.x % 32;
+    auto* dst = static_cast<gufo::hip::kv_codec::DeviceBlockQ4_0*>(cache) +
+                p * (kMqaHeadDim / 32) + blk;
+    gufo::hip::kv_codec::StoreBlockQ4Wave32(src[threadIdx.x], lane, dst);
+  }
+}
+
 /// Task `task` of row t (cache position p), 256 threads: task 0 stores the
 /// row's key in the cache, task 1 its value, task 2 the LayerNorm of its
 /// indexer key (to the index cache), task 3 the indexer query's LayerNorm of
 /// the block input.
+template<quant::kv_codec::RowCodec KCodec, quant::kv_codec::RowCodec VCodec>
 __device__ __forceinline__ void MqaEpilogueTask(
     int task, int t, std::size_t p, const float* __restrict__ pr, int k_off,
-    int v_off, int idx_off, __half* __restrict__ k_cache,
-    __half* __restrict__ v_cache, __half* __restrict__ idx_cache,
+    int v_off, int idx_off, void* __restrict__ k_cache,
+    void* __restrict__ v_cache, __half* __restrict__ idx_cache,
     const float* __restrict__ kn_w, const float* __restrict__ kn_b,
     const float* __restrict__ xa, int ldxa, const float* __restrict__ qn_w,
     const float* __restrict__ qn_b, float* __restrict__ xq, float eps,
     float* red) {
-  if (task < 2) {
-    const int i = threadIdx.x;
-    __half* c = task == 0 ? k_cache : v_cache;
-    c[p * kMqaHeadDim + i] =
-        __float2half_rn(pr[(task == 0 ? k_off : v_off) + i]);
+  if (task == 0) {
+    StoreMqaRow256<KCodec>(k_cache, p, pr + k_off);
+  } else if (task == 1) {
+    StoreMqaRow256<VCodec>(v_cache, p, pr + v_off);
   } else if (task == 2) {
     __half* c = idx_cache + p * kIdxDim;
     LayerNormRow<kIdxDim>(pr + idx_off, kn_w, kn_b, eps, red,
@@ -305,23 +328,26 @@ __device__ __forceinline__ void MqaEpilogueTask(
 }
 
 /// grid (3 or 4, rows): MqaEpilogueTask (blockIdx.x, blockIdx.y).
+template<quant::kv_codec::RowCodec KCodec, quant::kv_codec::RowCodec VCodec>
 __global__ __launch_bounds__(256) void MqaProjEpilogueKernel(
     const float* __restrict__ proj, int ld_proj, int k_off, int v_off,
-    int idx_off, __half* __restrict__ k_cache, __half* __restrict__ v_cache,
+    int idx_off, void* __restrict__ k_cache, void* __restrict__ v_cache,
     __half* __restrict__ idx_cache, int pos0, const float* __restrict__ kn_w,
     const float* __restrict__ kn_b, const float* __restrict__ xa, int ldxa,
     const float* __restrict__ qn_w, const float* __restrict__ qn_b,
     float* __restrict__ xq, float eps) {
   __shared__ float red[32];
   const int task = blockIdx.x, t = blockIdx.y;
-  MqaEpilogueTask(task, t, static_cast<std::size_t>(pos0 + t),
-                  proj + static_cast<std::size_t>(t) * ld_proj, k_off, v_off,
-                  idx_off, k_cache, v_cache, idx_cache, kn_w, kn_b, xa, ldxa,
-                  qn_w, qn_b, xq, eps, red);
+  MqaEpilogueTask<KCodec, VCodec>(
+      task, t, static_cast<std::size_t>(pos0 + t),
+      proj + static_cast<std::size_t>(t) * ld_proj, k_off, v_off, idx_off,
+      k_cache, v_cache, idx_cache, kn_w, kn_b, xa, ldxa, qn_w, qn_b, xq, eps,
+      red);
 }
 
 /// MqaProjEpilogueKernel over lanes: batch row blockIdx.y writes to its
 /// lane's caches at the lane's position.
+template<quant::kv_codec::RowCodec KCodec, quant::kv_codec::RowCodec VCodec>
 __global__ __launch_bounds__(256) void MqaProjEpilogueLanesKernel(
     const float* __restrict__ proj, int ld_proj, int k_off, int v_off,
     int idx_off, MqaCacheLanes lanes, const float* __restrict__ kn_w,
@@ -334,10 +360,11 @@ __global__ __launch_bounds__(256) void MqaProjEpilogueLanesKernel(
   while (l + 1 < lanes.n && lanes.lane[l + 1].row0 <= t)
     ++l;
   const MqaCacheLane& L = lanes.lane[l];
-  MqaEpilogueTask(task, t, static_cast<std::size_t>(L.pos0 + t - L.row0),
-                  proj + static_cast<std::size_t>(t) * ld_proj, k_off, v_off,
-                  idx_off, L.k_cache, L.v_cache, L.idx_cache, kn_w, kn_b, xa,
-                  ldxa, qn_w, qn_b, xq, eps, red);
+  MqaEpilogueTask<KCodec, VCodec>(
+      task, t, static_cast<std::size_t>(L.pos0 + t - L.row0),
+      proj + static_cast<std::size_t>(t) * ld_proj, k_off, v_off, idx_off,
+      L.k_cache, L.v_cache, L.idx_cache, kn_w, kn_b, xa, ldxa, qn_w, qn_b, xq,
+      eps, red);
 }
 
 // ---- indexer top-k ---------------------------------------------------------
@@ -681,12 +708,13 @@ struct AttnLds {
   float l_s[kHeads];
 };
 
-template<bool kFull>
+template<bool kFull, quant::kv_codec::RowCodec KCodec,
+         quant::kv_codec::RowCodec VCodec>
 __device__ __forceinline__ void SplitBlock(AttnLds& L, int sp, int t, int cnt,
                                            int j_begin,
                                            const float* __restrict__ q, int ldq,
-                                           const __half* __restrict__ kc,
-                                           const __half* __restrict__ vc,
+                                           const void* __restrict__ kc,
+                                           const void* __restrict__ vc,
                                            const RowKeys& keys, int rows,
                                            float* __restrict__ part) {
   auto& ks = L.ks;
@@ -717,28 +745,43 @@ __device__ __forceinline__ void SplitBlock(AttnLds& L, int sp, int t, int cnt,
   }
   __syncthreads();
   const int row_k = tid / 32, col_d = (tid % 32) * 8;
-  // 32-bit byte offsets from the caches' (uniform) bases.
-  const auto at = [](const __half* base, int key, int col) {
+  // 32-bit byte offsets from the caches' (uniform) bases for the F16 path.
+  const auto at_f16 = [](const void* base, int key, int col) {
     const std::uint32_t off = (static_cast<std::uint32_t>(key) * kHeadDim +
                                static_cast<std::uint32_t>(col)) *
                               static_cast<std::uint32_t>(sizeof(__half));
-    return reinterpret_cast<const __half*>(reinterpret_cast<const char*>(base) +
-                                           off);
+    return reinterpret_cast<const __half*>(
+        static_cast<const char*>(base) + off);
   };
-  // One token's keys are read by no other block.
-  const auto cached = [&](const __half* base, int key) {
-    const auto* p = reinterpret_cast<const uint4*>(at(base, key, col_d));
-    return rows == 1 ? LoadOnce(p) : *p;
+  const auto load_k8 = [&](const void* base, int key) -> uint4 {
+    if constexpr (KCodec == quant::kv_codec::RowCodec::kF16) {
+      const auto* p = reinterpret_cast<const uint4*>(at_f16(base, key, col_d));
+      return rows == 1 ? LoadOnce(p) : *p;
+    } else {
+      return gufo::hip::kv_codec::DequantizeGroup8<KCodec>(
+          base, static_cast<std::size_t>(key), kHeadDim,
+          static_cast<std::uint32_t>(col_d));
+    }
+  };
+  const auto load_v8 = [&](const void* base, int key) -> uint4 {
+    if constexpr (VCodec == quant::kv_codec::RowCodec::kF16) {
+      const auto* p = reinterpret_cast<const uint4*>(at_f16(base, key, col_d));
+      return rows == 1 ? LoadOnce(p) : *p;
+    } else {
+      return gufo::hip::kv_codec::DequantizeGroup8<VCodec>(
+          base, static_cast<std::size_t>(key), kHeadDim,
+          static_cast<std::uint32_t>(col_d));
+    }
   };
   uint4 kreg[kKeyPasses];
 #pragma unroll
   for (int r = 0; r < kKeyPasses; ++r)
-    kreg[r] = cached(kc, key_s[row_k + r * (kAttnThreads / 32)]);
+    kreg[r] = load_k8(kc, key_s[row_k + r * (kAttnThreads / 32)]);
   // Values the same way: to LDS (over the keys) once the dots are done.
   uint4 vreg[kKeyPasses];
 #pragma unroll
   for (int r = 0; r < kKeyPasses; ++r)
-    vreg[r] = cached(vc, key_s[row_k + r * (kAttnThreads / 32)]);
+    vreg[r] = load_v8(vc, key_s[row_k + r * (kAttnThreads / 32)]);
 #pragma unroll
   for (int r = 0; r < kKeyPasses; ++r)
     *reinterpret_cast<uint4*>(&ks[row_k + r * (kAttnThreads / 32)][col_d]) =
@@ -906,9 +949,10 @@ __device__ __forceinline__ void CombineBlock(int c, int t,
 /// splits, the rest its combine blocks, which wait for the token's 32 splits
 /// (lower block indices, dispatched first). The last combine block of a
 /// token resets its counters.
+template<quant::kv_codec::RowCodec KCodec, quant::kv_codec::RowCodec VCodec>
 __device__ __forceinline__ void AttnBlock(
     AttnLds& lds, int b, int t, const float* __restrict__ q, int ldq,
-    const __half* __restrict__ kc, const __half* __restrict__ vc, int pos0,
+    const void* __restrict__ kc, const void* __restrict__ vc, int pos0,
     const std::int32_t* __restrict__ sel,
     const std::int32_t* __restrict__ count, int sel_ld, int rows,
     float* __restrict__ part, float* __restrict__ out, int ldo, int tree_mode,
@@ -931,11 +975,11 @@ __device__ __forceinline__ void AttnBlock(
       for (int i = 0; i < kHeadsPerThread; ++i)
         out_base[(hg * kHeadsPerThread + i) * kStride + 2 + d] = 0.0f;
     } else if (cnt == kSplitKeys) {
-      SplitBlock<true>(lds, b, t, cnt, j_begin, q, ldq, kc, vc, keys, rows,
-                       part);
+      SplitBlock<true, KCodec, VCodec>(lds, b, t, cnt, j_begin, q, ldq, kc, vc,
+                                       keys, rows, part);
     } else {
-      SplitBlock<false>(lds, b, t, cnt, j_begin, q, ldq, kc, vc, keys, rows,
-                        part);
+      SplitBlock<false, KCodec, VCodec>(lds, b, t, cnt, j_begin, q, ldq, kc, vc,
+                                        keys, rows, part);
     }
     __threadfence();
     __syncthreads();
@@ -955,9 +999,10 @@ __device__ __forceinline__ void AttnBlock(
   }
 }
 
+template<quant::kv_codec::RowCodec KCodec, quant::kv_codec::RowCodec VCodec>
 __global__ __launch_bounds__(kAttnThreads) void AttentionSplitCombineKernel(
-    const float* __restrict__ q, int ldq, const __half* __restrict__ kc,
-    const __half* __restrict__ vc, int pos0,
+    const float* __restrict__ q, int ldq, const void* __restrict__ kc,
+    const void* __restrict__ vc, int pos0,
     const std::int32_t* __restrict__ sel,
     const std::int32_t* __restrict__ count, int sel_ld, int rows,
     float* __restrict__ part, float* __restrict__ out, int ldo, int tree_mode,
@@ -970,14 +1015,16 @@ __global__ __launch_bounds__(kAttnThreads) void AttentionSplitCombineKernel(
   const int t = b < nsplit ? b / kSplits : (b - nsplit) / kCombineBlocks;
   const int ab =
       b < nsplit ? b % kSplits : kSplits + (b - nsplit) % kCombineBlocks;
-  AttnBlock(lds, ab, t, q, ldq, kc, vc, pos0, sel, count, sel_ld, rows, part,
-            out, ldo, tree_mode, g_attn_sync[t], waits);
+  AttnBlock<KCodec, VCodec>(lds, ab, t, q, ldq, kc, vc, pos0, sel, count,
+                            sel_ld, rows, part, out, ldo, tree_mode,
+                            g_attn_sync[t], waits);
 }
 
 /// AttentionSplitCombineKernel over lanes: blocks [0, 32 rows) are the
 /// splits of batch row b / 32, the rest the combine blocks of row
 /// (b - 32 rows) / 8; each runs AttnBlock for its lane's operands, with the
 /// lane's rows and its own part region, as the lane's launch does.
+template<quant::kv_codec::RowCodec KCodec, quant::kv_codec::RowCodec VCodec>
 __global__ __launch_bounds__(kAttnThreads) void AttentionLanesKernel(
     const float* __restrict__ q, int ldq, AttnLanes lanes,
     const std::int32_t* __restrict__ sel,
@@ -994,11 +1041,27 @@ __global__ __launch_bounds__(kAttnThreads) void AttentionLanesKernel(
     ++l;
   const AttnLane& L = lanes.lane[l];
   const std::size_t r0 = static_cast<std::size_t>(L.row0);
-  AttnBlock(lds, ab, t - L.row0, q + r0 * ldq, ldq, L.k_cache, L.v_cache,
-            L.pos0, L.sparse ? sel + r0 * sel_ld : nullptr,
-            L.sparse ? count + r0 : nullptr, sel_ld, L.rows,
-            part + r0 * kSplits * kHeads * kStride, out + r0 * ldo, ldo, 0,
-            g_attn_sync[t], waits);
+  AttnBlock<KCodec, VCodec>(
+      lds, ab, t - L.row0, q + r0 * ldq, ldq, L.k_cache, L.v_cache, L.pos0,
+      L.sparse ? sel + r0 * sel_ld : nullptr, L.sparse ? count + r0 : nullptr,
+      sel_ld, L.rows, part + r0 * kSplits * kHeads * kStride, out + r0 * ldo,
+      ldo, 0, g_attn_sync[t], waits);
+}
+
+template<class F>
+void DispatchKvPair(quant::kv_codec::RowCodec k_codec,
+                    quant::kv_codec::RowCodec v_codec, F&& fn) {
+  using quant::kv_codec::RowCodec;
+  if (k_codec == RowCodec::kF16 && v_codec == RowCodec::kF16)
+    fn.template operator()<RowCodec::kF16, RowCodec::kF16>();
+  else if (k_codec == RowCodec::kQ8_0 && v_codec == RowCodec::kQ8_0)
+    fn.template operator()<RowCodec::kQ8_0, RowCodec::kQ8_0>();
+  else if (k_codec == RowCodec::kQ8_0 && v_codec == RowCodec::kQ4_0)
+    fn.template operator()<RowCodec::kQ8_0, RowCodec::kQ4_0>();
+  else if (k_codec == RowCodec::kQ4_0 && v_codec == RowCodec::kQ4_0)
+    fn.template operator()<RowCodec::kQ4_0, RowCodec::kQ4_0>();
+  else
+    throw std::invalid_argument("nemochonk: unsupported KV codec pair");
 }
 
 __global__ void ResetAttentionCountersKernel() {
@@ -1014,12 +1077,17 @@ void MqaProjEpilogueLanes(hipStream_t s, const float* proj, int ld_proj,
                           const MqaCacheLanes& lanes, int rows,
                           const float* k_norm, const float* k_norm_b,
                           const float* xa, int ldxa, const float* q_norm,
-                          const float* q_norm_b, float* xq, float eps) {
+                          const float* q_norm_b, float* xq, float eps,
+                          quant::kv_codec::RowCodec k_codec,
+                          quant::kv_codec::RowCodec v_codec) {
   if (rows <= 0)
     return;
-  MqaProjEpilogueLanesKernel<<<dim3(xq != nullptr ? 4 : 3, rows), 256, 0, s>>>(
-      proj, ld_proj, k_off, v_off, idx_off, lanes, k_norm, k_norm_b, xa, ldxa,
-      q_norm, q_norm_b, xq, eps);
+  DispatchKvPair(k_codec, v_codec, [&]<auto KC, auto VC>() {
+    MqaProjEpilogueLanesKernel<KC, VC>
+        <<<dim3(xq != nullptr ? 4 : 3, rows), 256, 0, s>>>(
+            proj, ld_proj, k_off, v_off, idx_off, lanes, k_norm, k_norm_b, xa,
+            ldxa, q_norm, q_norm_b, xq, eps);
+  });
 }
 
 unsigned TopKSmallLanes(hipStream_t s, const TopKLanes& lanes, int k,
@@ -1044,7 +1112,9 @@ bool AttentionSplitCombineLanes(hipStream_t s, const float* q, int ldq,
                                 const AttnLanes& lanes, const std::int32_t* sel,
                                 const std::int32_t* count, int sel_ld,
                                 float* out, int ldo, float* part,
-                                const WaitBound& waits) {
+                                const WaitBound& waits,
+                                quant::kv_codec::RowCodec k_codec,
+                                quant::kv_codec::RowCodec v_codec) {
   if (lanes.n < 1 || lanes.n > kAttnMaxLanes || part == nullptr ||
       waits.gave_up == nullptr)
     return false;
@@ -1058,9 +1128,11 @@ bool AttentionSplitCombineLanes(hipStream_t s, const float* q, int ldq,
   }
   if (rows > kMaxRows)
     return false;
-  AttentionLanesKernel<<<(kSplits + kCombineBlocks) * rows, kAttnThreads, 0,
-                         s>>>(q, ldq, lanes, sel, count, sel_ld, rows, part,
-                              out, ldo, waits);
+  DispatchKvPair(k_codec, v_codec, [&]<auto KC, auto VC>() {
+    AttentionLanesKernel<KC, VC>
+        <<<(kSplits + kCombineBlocks) * rows, kAttnThreads, 0, s>>>(
+            q, ldq, lanes, sel, count, sel_ld, rows, part, out, ldo, waits);
+  });
   return true;
 }
 
@@ -1133,24 +1205,30 @@ bool TopKSmall(hipStream_t s, const float* score, int ld, int pos0, int rows,
 }
 
 void MqaProjEpilogue(hipStream_t s, const float* proj, int ld_proj, int k_off,
-                     int v_off, int idx_off, __half* k_cache, __half* v_cache,
+                     int v_off, int idx_off, void* k_cache, void* v_cache,
                      __half* idx_cache, int pos0, int rows, const float* k_norm,
                      const float* k_norm_b, const float* xa, int ldxa,
                      const float* q_norm, const float* q_norm_b, float* xq,
-                     float eps) {
+                     float eps, quant::kv_codec::RowCodec k_codec,
+                     quant::kv_codec::RowCodec v_codec) {
   if (rows <= 0)
     return;
-  MqaProjEpilogueKernel<<<dim3(xq != nullptr ? 4 : 3, rows), 256, 0, s>>>(
-      proj, ld_proj, k_off, v_off, idx_off, k_cache, v_cache, idx_cache, pos0,
-      k_norm, k_norm_b, xa, ldxa, q_norm, q_norm_b, xq, eps);
+  DispatchKvPair(k_codec, v_codec, [&]<auto KC, auto VC>() {
+    MqaProjEpilogueKernel<KC, VC>
+        <<<dim3(xq != nullptr ? 4 : 3, rows), 256, 0, s>>>(
+            proj, ld_proj, k_off, v_off, idx_off, k_cache, v_cache, idx_cache,
+            pos0, k_norm, k_norm_b, xa, ldxa, q_norm, q_norm_b, xq, eps);
+  });
 }
 
 bool AttentionSplitCombine(hipStream_t s, const float* q, int ldq,
-                           const __half* k_cache, const __half* v_cache,
-                           int pos0, int rows, const std::int32_t* sel,
+                           const void* k_cache, const void* v_cache, int pos0,
+                           int rows, const std::int32_t* sel,
                            const std::int32_t* count, int sel_ld, float* out,
                            int ldo, float* part, int tree_mode,
-                           const WaitBound& waits) {
+                           const WaitBound& waits,
+                           quant::kv_codec::RowCodec k_codec,
+                           quant::kv_codec::RowCodec v_codec) {
   // A split holds at most 64 keys when the token has at most 2,048: every
   // sparse selection, and dense rows up to position 2,047.
   if (rows <= 0 || rows > kMaxRows || part == nullptr ||
@@ -1158,10 +1236,12 @@ bool AttentionSplitCombine(hipStream_t s, const float* q, int ldq,
     return false;
   if (sel == nullptr && pos0 + rows > kSplits * kSplitKeys)
     return false;
-  AttentionSplitCombineKernel<<<(kSplits + kCombineBlocks) * rows, kAttnThreads,
-                                0, s>>>(q, ldq, k_cache, v_cache, pos0, sel,
-                                        count, sel_ld, rows, part, out, ldo,
-                                        tree_mode, waits);
+  DispatchKvPair(k_codec, v_codec, [&]<auto KC, auto VC>() {
+    AttentionSplitCombineKernel<KC, VC>
+        <<<(kSplits + kCombineBlocks) * rows, kAttnThreads, 0, s>>>(
+            q, ldq, k_cache, v_cache, pos0, sel, count, sel_ld, rows, part, out,
+            ldo, tree_mode, waits);
+  });
   return true;
 }
 
