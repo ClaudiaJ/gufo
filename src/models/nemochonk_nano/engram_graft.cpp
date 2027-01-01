@@ -123,6 +123,8 @@ struct EngramGraft::Impl {
   int dev_cap_e_rows = 0;
   hipEvent_t h2d_done = nullptr;
   bool h2d_pending = false;
+  std::shared_ptr<std::atomic<bool>> direct_kv_in_use =
+      std::make_shared<std::atomic<bool>>(false);
   hipblasHandle_t blas = nullptr;
 
   // Optional XDNA2 BfpGemm prefill backend (single process-wide Device).
@@ -391,7 +393,10 @@ struct EngramGraft::Impl {
 
   void ReleaseWideCap(hipStream_t stream) noexcept {
     const bool free_kv = dev_cap_kv_rows > 512;
-    const bool free_hkv = host_cap_kv_rows > 512;
+    const bool free_hkv =
+        host_cap_kv_rows > 512 &&
+        !(direct_kv_in_use &&
+          direct_kv_in_use->load(std::memory_order_acquire));
     const bool free_e = dev_cap_e_rows > 512;
     if (!free_kv && !free_hkv && !free_e)
       return;
@@ -697,10 +702,36 @@ EngramGraft::Pending EngramGraft::BeginAsync(
 
   Impl* d = impl_.get();
   p.valid.assign(static_cast<std::size_t>(rows), 0.0f);
+  float* k_dst = nullptr;
+  float* v_dst = nullptr;
   if (p.used_npu) {
     // Banded streaming on NPU path: never allocate full rows * 6144 * 4 e_fp32!
-    p.k_host.resize(std::size_t(rows) * eg::kDModel);
-    p.v_host.resize(std::size_t(rows) * eg::kDModel);
+    // Write directly into the persistent pinned staging buffers (h_k / h_v)
+    // whenever no other in-flight Pending holds them, eliminating pageable
+    // vector allocation and memcpy in ApplyAfterLayer0.
+    if (d->direct_kv_in_use &&
+        !d->direct_kv_in_use->exchange(true, std::memory_order_acq_rel)) {
+      try {
+        if (d->h2d_pending && d->h2d_done != nullptr) {
+          HipCheck(hipEventSynchronize(d->h2d_done),
+                   "sync engram h2d before direct pinned write");
+          d->h2d_pending = false;
+        }
+        d->EnsureHostKvCap(nullptr, rows);
+        p.direct_kv_pinned = true;
+        p.direct_kv_guard = d->direct_kv_in_use;
+        k_dst = d->h_k;
+        v_dst = d->h_v;
+      } catch (...) {
+        d->direct_kv_in_use->store(false, std::memory_order_release);
+        throw;
+      }
+    } else {
+      p.k_host.resize(std::size_t(rows) * eg::kDModel);
+      p.v_host.resize(std::size_t(rows) * eg::kDModel);
+      k_dst = p.k_host.data();
+      v_dst = p.v_host.data();
+    }
   } else {
     p.e_fp32.resize(std::size_t(rows) * eg::kDEngram);
   }
@@ -710,9 +741,8 @@ EngramGraft::Pending EngramGraft::BeginAsync(
   job.fn = [d, snap = std::move(snap), skip_copy = std::move(skip_copy),
             ctx_start, rel_pos0, rows, tree_mode, img_token_id, tok_bytes,
             e_ptr = p.used_npu ? nullptr : p.e_fp32.data(),
-            v_ptr = p.valid.data(), used_npu = p.used_npu,
-            k_ptr = p.used_npu ? p.k_host.data() : nullptr,
-            vo_ptr = p.used_npu ? p.v_host.data() : nullptr]() mutable {
+            v_ptr = p.valid.data(), used_npu = p.used_npu, k_ptr = k_dst,
+            vo_ptr = v_dst]() mutable {
     const auto is_skipped = [&](std::size_t abs_pos,
                                 std::int32_t tok_id) noexcept {
       if (img_token_id >= 0 && tok_id == img_token_id)
@@ -784,38 +814,85 @@ EngramGraft::Pending EngramGraft::BeginAsync(
 
     if (used_npu && k_ptr && vo_ptr) {
       // Stream in 512-row bands matching BfpGemm native band size.
+      // Emit native BF16 via Call::x16 (halving host staging bandwidth and
+      // eliminating FP32->BF16->FP32 round-trip) and double-buffer
+      // GatherBatch(i+1) + RMSNormBf16(i+1) || BfpGemm::Run(i) for multi-band
+      // prefills.
       const int max_band = std::min(rows, kNpuBandRows);
       const auto ne = d->adapter.NormE();
       const float eps = d->adapter.Eps();
       std::vector<float> band_e(std::size_t(max_band) * eg::kDEngram);
-      std::vector<float> band_e_norm(std::size_t(max_band) * eg::kDEngram);
+      const int n_slots = rows > kNpuBandRows ? 2 : 1;
+      std::array<std::vector<std::uint16_t>, 2> band_bf16;
+      for (int s = 0; s < n_slots; ++s)
+        band_bf16[static_cast<std::size_t>(s)].resize(
+            std::size_t(max_band) * eg::kDEngram);
 
-      for (int r0 = 0; r0 < rows; r0 += kNpuBandRows) {
-        const int band = std::min(kNpuBandRows, rows - r0);
+      const auto prep_band = [&](int start, int band, int slot) {
         d->store->GatherBatch(
             std::span<const std::array<std::int64_t, eg::kL1Heads>>(
-                batch_rids.data() + r0, static_cast<std::size_t>(band)),
+                batch_rids.data() + start, static_cast<std::size_t>(band)),
             band_e.data());
+        std::uint16_t* dst_bf16 = band_bf16[static_cast<std::size_t>(slot)].data();
 #pragma omp parallel for schedule(static) if (band >= 32)
         for (int r = 0; r < band; ++r) {
           const float* xr = band_e.data() + std::size_t(r) * eg::kDEngram;
-          float* orow = band_e_norm.data() + std::size_t(r) * eg::kDEngram;
+          std::uint16_t* orow = dst_bf16 + std::size_t(r) * eg::kDEngram;
           double ss = 0.0;
           for (int i = 0; i < eg::kDEngram; ++i)
             ss += double(xr[i]) * double(xr[i]);
           const float inv =
               1.0f / std::sqrt(static_cast<float>(ss / eg::kDEngram) + eps);
           for (int i = 0; i < eg::kDEngram; ++i)
-            orow[i] = eg::Bf16ToFp32(eg::Fp32ToBf16(xr[i] * inv * ne[i]));
+            orow[i] = eg::Fp32ToBf16(xr[i] * inv * ne[i]);
         }
-        std::lock_guard lock(d->npu_mutex);
-        const std::array<gufo::npu::BfpGemm::Call, 2> calls = {{
-            {d->npu_id_k, band_e_norm.data(), band,
-             k_ptr + std::size_t(r0) * eg::kDModel},
-            {d->npu_id_v, band_e_norm.data(), band,
-             vo_ptr + std::size_t(r0) * eg::kDModel},
-        }};
-        d->npu_bfp.Run(calls);
+      };
+
+      prep_band(0, std::min(kNpuBandRows, rows), 0);
+
+      for (int r0 = 0, band_idx = 0; r0 < rows;
+           r0 += kNpuBandRows, ++band_idx) {
+        const int band = std::min(kNpuBandRows, rows - r0);
+        const int cur_slot = band_idx & 1;
+        const int next_slot = cur_slot ^ 1;
+        const int r_next = r0 + kNpuBandRows;
+        const bool has_next = r_next < rows;
+
+        std::exception_ptr prep_err;
+        std::exception_ptr npu_err;
+        std::thread prep_thr;
+        if (has_next) {
+          const int next_band = std::min(kNpuBandRows, rows - r_next);
+          prep_thr = std::thread([&, r_next, next_band, next_slot] {
+            try {
+              prep_band(r_next, next_band, next_slot);
+            } catch (...) {
+              prep_err = std::current_exception();
+            }
+          });
+        }
+
+        try {
+          std::lock_guard lock(d->npu_mutex);
+          const std::uint16_t* x16 =
+              band_bf16[static_cast<std::size_t>(cur_slot)].data();
+          const std::array<gufo::npu::BfpGemm::Call, 2> calls = {{
+              {d->npu_id_k, nullptr, band,
+               k_ptr + std::size_t(r0) * eg::kDModel, x16, nullptr},
+              {d->npu_id_v, nullptr, band,
+               vo_ptr + std::size_t(r0) * eg::kDModel, x16, nullptr},
+          }};
+          d->npu_bfp.Run(calls);
+        } catch (...) {
+          npu_err = std::current_exception();
+        }
+
+        if (prep_thr.joinable())
+          prep_thr.join();
+        if (npu_err)
+          std::rethrow_exception(npu_err);
+        if (prep_err)
+          std::rethrow_exception(prep_err);
       }
     } else if (e_ptr) {
       d->store->GatherBatch(batch_rids, e_ptr);
@@ -910,10 +987,12 @@ bool EngramGraft::ApplyAfterLayer0(hipStream_t stream, float* sc_streams,
   }
 
   impl_->EnsureKvCap(stream, rows);
-  if (pending.used_npu)
-    impl_->EnsureHostKvCap(stream, rows);
-  else
+  if (pending.used_npu) {
+    if (!pending.direct_kv_pinned)
+      impl_->EnsureHostKvCap(stream, rows);
+  } else {
     impl_->EnsureECap(stream, rows);
+  }
 
   struct RecordH2dGuard {
     Impl* d;
@@ -940,8 +1019,10 @@ bool EngramGraft::ApplyAfterLayer0(hipStream_t stream, float* sc_streams,
                                 std::memory_order_relaxed);
     const std::size_t kv_bytes =
         std::size_t(rows) * eg::kDModel * sizeof(float);
-    std::memcpy(impl_->h_k, pending.k_host.data(), kv_bytes);
-    std::memcpy(impl_->h_v, pending.v_host.data(), kv_bytes);
+    if (!pending.direct_kv_pinned) {
+      std::memcpy(impl_->h_k, pending.k_host.data(), kv_bytes);
+      std::memcpy(impl_->h_v, pending.v_host.data(), kv_bytes);
+    }
     HipCheck(hipMemcpyAsync(impl_->d_k, impl_->h_k, kv_bytes,
                             hipMemcpyHostToDevice, stream),
              "copy npu k");
@@ -953,6 +1034,7 @@ bool EngramGraft::ApplyAfterLayer0(hipStream_t stream, float* sc_streams,
       impl_->h2d_pending = true;
       h2d_guard.armed = false;
     }
+    pending.ReleaseDirectKv();
   } else {
     impl_->hip_calls.fetch_add(1, std::memory_order_relaxed);
     impl_->hip_tokens.fetch_add(static_cast<std::uint64_t>(rows),

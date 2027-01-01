@@ -3,6 +3,7 @@
 
 #include <hip/hip_runtime.h>
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -45,31 +46,41 @@ public:
         : active(other.active),
           rows(other.rows),
           used_npu(other.used_npu),
+          direct_kv_pinned(other.direct_kv_pinned),
+          direct_kv_guard(std::move(other.direct_kv_guard)),
           e_fp32(std::move(other.e_fp32)),
           k_host(std::move(other.k_host)),
           v_host(std::move(other.v_host)),
           valid(std::move(other.valid)),
           done(std::move(other.done)) {
       other.active = false;
+      other.direct_kv_pinned = false;
     }
     Pending& operator=(Pending&& other) noexcept {
       if (this != &other) {
         WaitIfPending();
+        ReleaseDirectKv();
         active = other.active;
         rows = other.rows;
         used_npu = other.used_npu;
+        direct_kv_pinned = other.direct_kv_pinned;
+        direct_kv_guard = std::move(other.direct_kv_guard);
         e_fp32 = std::move(other.e_fp32);
         k_host = std::move(other.k_host);
         v_host = std::move(other.v_host);
         valid = std::move(other.valid);
         done = std::move(other.done);
         other.active = false;
+        other.direct_kv_pinned = false;
       }
       return *this;
     }
     Pending(const Pending&) = delete;
     Pending& operator=(const Pending&) = delete;
-    ~Pending() { WaitIfPending(); }
+    ~Pending() {
+      WaitIfPending();
+      ReleaseDirectKv();
+    }
 
     void WaitIfPending() noexcept {
       if (done.valid()) {
@@ -80,9 +91,20 @@ public:
       }
     }
 
+    void ReleaseDirectKv() noexcept {
+      if (direct_kv_pinned) {
+        if (direct_kv_guard)
+          direct_kv_guard->store(false, std::memory_order_release);
+        direct_kv_pinned = false;
+        direct_kv_guard.reset();
+      }
+    }
+
     bool active{false};
     int rows{0};
     bool used_npu{false};
+    bool direct_kv_pinned{false};
+    std::shared_ptr<std::atomic<bool>> direct_kv_guard;
     std::vector<float> e_fp32;
     std::vector<float> k_host;
     std::vector<float> v_host;
