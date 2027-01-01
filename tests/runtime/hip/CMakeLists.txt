@@ -78,6 +78,14 @@ gufo_add_test(hip_weight_upload_test
   LIBS gufo_core
   LABELS hip gpu rdna35 core-gpu)
 
+add_executable(kv_codec_hip_test kv_codec_hip_test.hip)
+target_include_directories(kv_codec_hip_test PRIVATE ${PROJECT_SOURCE_DIR})
+target_link_libraries(kv_codec_hip_test PRIVATE gufo_core hip::host)
+add_test(NAME kv_codec_hip_test COMMAND kv_codec_hip_test
+  WORKING_DIRECTORY ${PROJECT_BINARY_DIR})
+set_tests_properties(kv_codec_hip_test PROPERTIES
+  LABELS "gpu;hip;rdna35;core-gpu;kv" TIMEOUT 60)
+
 gufo_add_test(expert_stream_test
   SOURCES expert_stream_test.cpp
   LIBS gufo_expert_stream_hip
