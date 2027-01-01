@@ -33,6 +33,8 @@ include/gufo/ext/experimental/hip_graph_decode_executor.hpp
 include/gufo/ext/experimental/hip_utils.hpp
 include/gufo/ext/experimental/hipblaslt_plan_database.hpp
 include/gufo/ext/experimental/host_allocations.hpp
+include/gufo/ext/experimental/kv_codec.hpp
+include/gufo/ext/experimental/kv_codec_device.hpp
 include/gufo/ext/experimental/lora_adapter.hpp
 include/gufo/ext/experimental/low_rank.hpp
 include/gufo/ext/experimental/managed_alloc.hpp
@@ -159,6 +161,7 @@ src/families/qwen/npu/cpu_team.hpp
 src/families/qwen/npu/qwen3_cpu_draft.hpp
 src/families/qwen/npu/qwen3_decoder.hpp
 src/families/qwen/npu/qwen3_prefill.hpp
+src/families/qwen/qwen4exp_engine/continuation_layout.hpp
 src/families/qwen/qwen4exp_engine/dflash2.hpp
 src/families/qwen/qwen4exp_engine/dflash2_policy.hpp
 src/families/qwen/qwen4exp_engine/engine.hpp
@@ -262,6 +265,7 @@ src/runtime/hip/expert_stream/store_setup.hpp
 src/runtime/hip/heap_placement.hpp
 src/runtime/hip/hip_utils.hpp
 src/runtime/hip/host_allocations.hpp
+src/runtime/hip/kv_codec_device.hpp
 src/runtime/hip/managed_alloc.hpp
 src/runtime/hip/remap_barrier_device.hpp
 src/runtime/hip/rocblas_gemm.hpp
@@ -294,6 +298,7 @@ src/runtime/model/session_mode.hpp
 src/runtime/quant/ggml_dequant.hpp
 src/runtime/quant/ggml_gemm.hpp
 src/runtime/quant/ggml_row_decode.hpp
+src/runtime/quant/kv_codec/codec.hpp
 src/runtime/sampling/sampling.hpp
 src/runtime/sampling/text_sampling_defaults.hpp
 src/runtime/sched/cancellable_gate.hpp

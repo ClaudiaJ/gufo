@@ -23,7 +23,10 @@
 #include <cstddef>
 #include <cstdint>
 #include <gufo/ext/adapter.hpp>
+#include <gufo/ext/experimental/kv_codec.hpp>
 #include <span>
+#include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -38,8 +41,56 @@ namespace gufo::models::nemochonk {
 class Session;
 
 inline constexpr std::uint32_t kStateLayoutVersion = 2;
-inline constexpr std::size_t kKvRowBytes = Config::kHeadDim * 2;  // f16
 inline constexpr std::size_t kIdxRowBytes = Config::kIdxDim * 2;  // f16
+
+/// Per-tensor KV cache codec selection for trunk MQA layers and MTP head.
+struct KvCodecSpec {
+  quant::kv_codec::RowCodec k{quant::kv_codec::RowCodec::kF16};
+  quant::kv_codec::RowCodec v{quant::kv_codec::RowCodec::kF16};
+  quant::kv_codec::RowCodec mtp_k{quant::kv_codec::RowCodec::kF16};
+  quant::kv_codec::RowCodec mtp_v{quant::kv_codec::RowCodec::kF16};
+
+  [[nodiscard]] bool operator==(const KvCodecSpec&) const = default;
+  [[nodiscard]] bool IsDefaultF16() const noexcept {
+    return k == quant::kv_codec::RowCodec::kF16 &&
+           v == quant::kv_codec::RowCodec::kF16 &&
+           mtp_k == quant::kv_codec::RowCodec::kF16 &&
+           mtp_v == quant::kv_codec::RowCodec::kF16;
+  }
+};
+
+/// Row byte stride for one 256-wide MQA K or V head in `codec`.
+[[nodiscard]] constexpr std::size_t KvRowBytes(
+    quant::kv_codec::RowCodec codec) noexcept {
+  switch (codec) {
+    case quant::kv_codec::RowCodec::kF16:
+      return Config::kHeadDim * 2;
+    case quant::kv_codec::RowCodec::kQ8_0:
+      return (Config::kHeadDim / quant::kv_codec::kBlockElements) *
+             sizeof(quant::kv_codec::BlockQ8_0);
+    case quant::kv_codec::RowCodec::kQ4_0:
+      return (Config::kHeadDim / quant::kv_codec::kBlockElements) *
+             sizeof(quant::kv_codec::BlockQ4_0);
+  }
+  return Config::kHeadDim * 2;
+}
+
+/// Canonical dtype label for a `(k, v)` codec pair ("f16", "q8_0",
+/// "q8_0_q4_0", or "q4_0").
+[[nodiscard]] std::string KvCodecName(quant::kv_codec::RowCodec k,
+                                      quant::kv_codec::RowCodec v);
+
+/// Parses explicit canonical trunk and optional MTP codec strings
+/// ("f16", "q8_0", "q8_0_q4_0", or "q4_0"). Empty `trunk` defaults to "f16";
+/// empty `mtp` inherits `trunk`. Throws std::invalid_argument on any other
+/// value.
+[[nodiscard]] KvCodecSpec ParseKvCodec(std::string_view trunk,
+                                       std::string_view mtp = {});
+
+/// Reads `GUFO_KV_CACHE_TYPE` (default "f16") and optional
+/// `GUFO_MTP_KV_CACHE_TYPE` (default: inherit trunk). Throws
+/// std::invalid_argument on an unrecognized value.
+[[nodiscard]] KvCodecSpec ParseKvCodecFromEnv();
 inline constexpr std::size_t kGdpStateBytes =
     std::size_t{Config::kGdpHeads} * Config::kGdpValue * Config::kGdpKey * 4;
 inline constexpr std::size_t kGdpConvBytes =
@@ -83,14 +134,19 @@ struct StateMeta {
   std::uint32_t mqa_blocks{0};
   std::uint32_t gdp_blocks{0};
   std::uint32_t mtp{0};  // the MTP components follow the trunk
-  std::uint8_t reserved[32]{};
+  std::uint8_t k_codec{0};
+  std::uint8_t v_codec{0};
+  std::uint8_t mtp_k_codec{0};
+  std::uint8_t mtp_v_codec{0};
+  std::uint8_t reserved[28]{};
 };
 static_assert(sizeof(StateMeta) == kMetaBytes);
 
 class StateLayout {
 public:
-  StateLayout(const Config& config, bool mtp);
+  StateLayout(const Config& config, bool mtp, KvCodecSpec kv_codec = {});
   [[nodiscard]] bool mtp() const { return mtp_; }
+  [[nodiscard]] const KvCodecSpec& kv_codec() const { return kv_codec_; }
 
   [[nodiscard]] std::span<const StateComponent> components() const {
     return components_;
@@ -117,6 +173,7 @@ private:
   std::vector<StateComponent> components_;
   std::uint32_t mqa_blocks_{0}, gdp_blocks_{0};
   bool mtp_{false};
+  KvCodecSpec kv_codec_{};
 };
 
 /// The only code that touches a Session's buffers for the cache: row ranges,

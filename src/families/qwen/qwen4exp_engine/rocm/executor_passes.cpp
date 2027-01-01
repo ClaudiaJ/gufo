@@ -1485,10 +1485,63 @@ static_assert(offsetof(SnapshotHeader, payload_bytes) == 104);
 
 namespace {
 
+constexpr char CodecTag(quant::kv_codec::RowCodec c) noexcept {
+  switch (c) {
+    case quant::kv_codec::RowCodec::kF16:
+      return 'F';
+    case quant::kv_codec::RowCodec::kQ8_0:
+      return '8';
+    case quant::kv_codec::RowCodec::kQ4_0:
+      return '4';
+  }
+  return 'F';
+}
+
+constexpr quant::kv_codec::RowCodec TagToCodec(char ch) noexcept {
+  switch (ch) {
+    case '8':
+      return quant::kv_codec::RowCodec::kQ8_0;
+    case '4':
+      return quant::kv_codec::RowCodec::kQ4_0;
+    case 'F':
+    default:
+      return quant::kv_codec::RowCodec::kF16;
+  }
+}
+
+constexpr std::array<char, 8> SnapshotMagicForCodec(
+    const KvCodecSpec& codec) noexcept {
+  if (codec.IsDefaultF16())
+    return kSnapshotMagic;
+  return {'Q',
+          'F',
+          'N',
+          'K',
+          CodecTag(codec.k),
+          CodecTag(codec.v),
+          CodecTag(codec.mtp_k),
+          CodecTag(codec.mtp_v)};
+}
+
+constexpr KvCodecSpec SnapshotCodecFromMagic(
+    const std::array<char, 8>& magic) noexcept {
+  if (magic[0] == 'Q' && magic[1] == 'F' && magic[2] == 'N' &&
+      magic[3] == 'K') {
+    return KvCodecSpec{
+        .k = TagToCodec(magic[4]),
+        .v = TagToCodec(magic[5]),
+        .mtp_k = TagToCodec(magic[6]),
+        .mtp_v = TagToCodec(magic[7]),
+    };
+  }
+  return KvCodecSpec{};
+}
+
 SnapshotHeader MakeSnapshotHeader(const Config& c, const MixerHeads& heads,
-                                  bool has_mtp, const Session& session) {
+                                  bool has_mtp, const Session& session,
+                                  const KvCodecSpec& kv_codec) {
   SnapshotHeader h{};
-  h.magic = kSnapshotMagic;
+  h.magic = SnapshotMagicForCodec(kv_codec.CanonicalForMtp(has_mtp));
   h.num_layers = c.num_layers;
   h.full_attention_interval = c.full_attention_interval;
   h.conv_elems = (c.ssm_conv_kernel - 1) * heads.SsmConvChannels();
@@ -1571,8 +1624,11 @@ std::uint64_t Executor::WalkSnapshot(const SnapshotHeader& h,
               std::uint64_t{h.ple_elems} * sizeof(float), "PLE history")) {
     return 0;
   }
-  const std::uint64_t kv_bytes =
-      std::uint64_t{h.position} * h.kv_row * sizeof(__half);
+  const KvCodecSpec kv_codec = SnapshotCodecFromMagic(h.magic);
+  const std::uint64_t k_row_bytes = KvRowBytes(h.kv_row, kv_codec.k);
+  const std::uint64_t v_row_bytes = KvRowBytes(h.kv_row, kv_codec.v);
+  const std::uint64_t k_bytes = std::uint64_t{h.position} * k_row_bytes;
+  const std::uint64_t v_bytes = std::uint64_t{h.position} * v_row_bytes;
   const std::uint64_t index_row_bytes =
       std::uint64_t{h.indexer_head_dim} * sizeof(float);
   const std::uint32_t index_begin = h.blocks * h.compress_ratio;
@@ -1582,10 +1638,10 @@ std::uint64_t Executor::WalkSnapshot(const SnapshotHeader& h,
   for (std::uint32_t il = 0; il < h.num_layers; ++il) {
     if (((il + 1) % h.full_attention_interval) == 0) {
       const auto* at = attention(il);
-      if (!region(at != nullptr ? at->k_cache : nullptr, kv_bytes, "K cache",
-                  std::uint64_t{h.kv_row} * sizeof(__half)) ||
-          !region(at != nullptr ? at->v_cache : nullptr, kv_bytes, "V cache",
-                  std::uint64_t{h.kv_row} * sizeof(__half))) {
+      if (!region(at != nullptr ? at->k_cache : nullptr, k_bytes, "K cache",
+                  k_row_bytes) ||
+          !region(at != nullptr ? at->v_cache : nullptr, v_bytes, "V cache",
+                  v_row_bytes)) {
         return 0;
       }
       // Serialize only unpooled rows, in chronological order. The physical
@@ -1632,14 +1688,16 @@ std::uint64_t Executor::WalkSnapshot(const SnapshotHeader& h,
             "draft pooled keys",
             std::uint64_t{h.indexer_head_dim} * sizeof(__half), true, true))
       return 0;
-    const std::uint64_t mtp_kv_bytes =
-        std::uint64_t{h.mtp_position} * h.kv_row * sizeof(__half);
-    if (!region(mtp != nullptr ? mtp->k_cache : nullptr, mtp_kv_bytes,
-                "draft K cache", std::uint64_t{h.kv_row} * sizeof(__half),
-                true) ||
-        !region(mtp != nullptr ? mtp->v_cache : nullptr, mtp_kv_bytes,
-                "draft V cache", std::uint64_t{h.kv_row} * sizeof(__half),
-                true) ||
+    const std::uint64_t mtp_k_row_bytes = KvRowBytes(h.kv_row, kv_codec.mtp_k);
+    const std::uint64_t mtp_v_row_bytes = KvRowBytes(h.kv_row, kv_codec.mtp_v);
+    const std::uint64_t mtp_k_bytes =
+        std::uint64_t{h.mtp_position} * mtp_k_row_bytes;
+    const std::uint64_t mtp_v_bytes =
+        std::uint64_t{h.mtp_position} * mtp_v_row_bytes;
+    if (!region(mtp != nullptr ? mtp->k_cache : nullptr, mtp_k_bytes,
+                "draft K cache", mtp_k_row_bytes, true) ||
+        !region(mtp != nullptr ? mtp->v_cache : nullptr, mtp_v_bytes,
+                "draft V cache", mtp_v_row_bytes, true) ||
         !region(
             mtp != nullptr ? mtp->h : nullptr,
             h.mtp_residual_valid ? std::uint64_t{h.hc_dim} * sizeof(float) : 0,
@@ -1656,8 +1714,9 @@ std::uint64_t Executor::WalkSnapshot(const SnapshotHeader& h,
 
 std::uint64_t Executor::SnapshotBytes(const Session& session,
                                       std::uint32_t hidden_rows) const {
-  SnapshotHeader h = MakeSnapshotHeader(config(), model_->trunk_heads(),
-                                        session.mtp_enabled_, session);
+  SnapshotHeader h =
+      MakeSnapshotHeader(config(), model_->trunk_heads(), session.mtp_enabled_,
+                         session, kv_codec_);
   h.blocks = session.blocks_;
   h.mtp_blocks = session.mtp_.blocks;
   h.mtp_position = session.mtp_.position;
@@ -1689,8 +1748,9 @@ bool Executor::SaveSnapshot(const Session& session, std::uint32_t hidden_rows,
     AssignError(error_msg, "kept trunk rows exceed the position or batch");
     return false;
   }
-  SnapshotHeader h = MakeSnapshotHeader(config(), model_->trunk_heads(),
-                                        session.mtp_enabled_, session);
+  SnapshotHeader h =
+      MakeSnapshotHeader(config(), model_->trunk_heads(), session.mtp_enabled_,
+                         session, kv_codec_);
   h.blocks = session.blocks_;
   h.mtp_blocks = session.mtp_.blocks;
   h.mtp_position = session.mtp_.position;
@@ -1825,7 +1885,7 @@ std::uint64_t Executor::PrefillCheckpointBytes(const Session& session,
                                                std::uint32_t position) const {
   const auto& c = config();
   auto h = MakeSnapshotHeader(c, model_->trunk_heads(), session.mtp_enabled_,
-                              session);
+                              session, kv_codec_);
   h.position = position;
   h.blocks =
       c.compress_ratio > 0 ? position / c.compress_ratio : session.blocks_;
@@ -1858,8 +1918,9 @@ bool Executor::RestoreSnapshot(Session& session,
   }
   SnapshotHeader h{};
   std::memcpy(&h, payload.data(), sizeof(h));
-  const SnapshotHeader mine = MakeSnapshotHeader(
-      config(), model_->trunk_heads(), session.mtp_enabled_, session);
+  const SnapshotHeader mine =
+      MakeSnapshotHeader(config(), model_->trunk_heads(), session.mtp_enabled_,
+                         session, kv_codec_);
   if (!SameGeometry(h, mine)) {
     AssignError(error_msg, "snapshot was taken with another model geometry");
     return false;
@@ -2688,7 +2749,8 @@ bool Executor::MtpBody(Session& session, std::uint32_t n, std::uint32_t pos,
                           nullptr, attn.k_cache, attn.v_cache, n, 0,
                           heads.attn_kv, heads.attn_dim, c.rotary_dim,
                           &session.control_->mtp_position, c.rope_theta,
-                          c.rms_eps, stream_, attn.rope, false, yarn_)) {
+                          c.rms_eps, stream_, attn.rope, false, yarn_, {},
+                          kv_codec_.mtp_k, kv_codec_.mtp_v)) {
       AssignError(error_msg, "MTP cache projection failed");
       return false;
     }

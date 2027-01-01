@@ -75,11 +75,103 @@ tokenization::TokenId QwenGpuExecutor::ForwardPromptChunk(
                                        compute_logits);
 }
 
+std::vector<float> QwenGpuExecutor::ForwardSharedPrefixSuffixHidden(
+    std::uint32_t pin_len,
+    std::span<const std::span<const tokenization::TokenId>> suffixes) {
+  CheckReset();
+  CheckPrefillCancellation();
+  if (continuation_hooks_ != nullptr) {
+    throw std::logic_error(
+        "ForwardSharedPrefixSuffixHidden cannot run while continuation hooks "
+        "are active");
+  }
+  if (!arena_.HasSavedState() || arena_.SavedContext() != pin_len) {
+    throw std::invalid_argument(
+        "ForwardSharedPrefixSuffixHidden requires SaveState(pin_len) matching "
+        "pin_len");
+  }
+  if (vision_input_.layout().PrefixLength() > pin_len) {
+    throw std::invalid_argument(
+        "ForwardSharedPrefixSuffixHidden does not support vision tokens "
+        "extending past pin_len");
+  }
+  if (suffixes.empty()) {
+    return {};
+  }
+
+  const std::size_t max_batch = arena_.GetMaxBatch();
+  const std::size_t max_context = arena_.GetMaxContext();
+  std::size_t total_tokens = 0;
+  std::size_t max_suffix_len = 0;
+  for (const auto suffix : suffixes) {
+    if (suffix.empty()) {
+      throw std::invalid_argument(
+          "ForwardSharedPrefixSuffixHidden requires non-empty suffixes");
+    }
+    if (suffix.size() > max_batch - total_tokens) {
+      throw std::invalid_argument(
+          "ForwardSharedPrefixSuffixHidden total suffix tokens exceed GPU "
+          "batch capacity");
+    }
+    total_tokens += suffix.size();
+    max_suffix_len = std::max(max_suffix_len, suffix.size());
+  }
+  if (static_cast<std::size_t>(pin_len) > max_context ||
+      max_suffix_len > max_context - static_cast<std::size_t>(pin_len)) {
+    throw std::invalid_argument(
+        "ForwardSharedPrefixSuffixHidden pin_len + max_suffix_len exceeds "
+        "context length");
+  }
+
+  std::vector<tokenization::TokenId> packed_tokens;
+  packed_tokens.reserve(total_tokens);
+  std::vector<SharedPrefixSegment> segments;
+  segments.reserve(suffixes.size());
+  for (const auto suffix : suffixes) {
+    segments.push_back(
+        {.row_offset = packed_tokens.size(), .length = suffix.size()});
+    packed_tokens.insert(packed_tokens.end(), suffix.begin(), suffix.end());
+  }
+
+  arena_.RestoreState();
+  struct RestoreGuard {
+    QwenGpuArena& arena;
+    bool completed{false};
+    ~RestoreGuard() {
+      if (!completed && arena.stream != nullptr) {
+        (void)hipStreamSynchronize(arena.stream);
+      }
+      if (arena.HasSavedState()) {
+        arena.RestoreState();
+      }
+    }
+  } restore_guard{arena_};
+
+  std::vector<float> final_hiddens(suffixes.size() *
+                                   weights_.config.hidden_size);
+  const SharedPrefixBatchPlan plan{
+      .pin_len = pin_len,
+      .max_suffix_len = max_suffix_len,
+      .segments = segments,
+      .final_hiddens = &final_hiddens,
+  };
+  if (lora_) {
+    DeviceLoraPlan::Submission submission{*lora_, arena_.stream};
+    (void)ForwardPromptChunkImpl<true>(packed_tokens, pin_len, false, &plan);
+  } else {
+    (void)ForwardPromptChunkImpl<false>(packed_tokens, pin_len, false, &plan);
+  }
+  restore_guard.completed = true;
+  return final_hiddens;
+}
+
 template<bool Adapted>
 tokenization::TokenId QwenGpuExecutor::ForwardPromptChunkImpl(
     std::span<const tokenization::TokenId> prompt_tokens,
-    std::uint32_t start_pos, bool compute_logits) {
+    std::uint32_t start_pos, bool compute_logits,
+    const SharedPrefixBatchPlan* shared_plan) {
   CheckReset();
+  const bool is_shared_prefix = shared_plan != nullptr;
   const auto& config = weights_.config;
   const std::size_t hidden_size = config.hidden_size;
   const std::size_t intermediate_size = config.intermediate_size;
@@ -100,16 +192,25 @@ tokenization::TokenId QwenGpuExecutor::ForwardPromptChunkImpl(
   if (batch_size > arena_.GetMaxBatch()) {
     throw std::length_error("prompt chunk exceeds the GPU batch length");
   }
-  arena_.EnsureKvRows(start_pos + static_cast<std::uint32_t>(batch_size));
-  models::qwen::ContinuationWrite write(
-      continuation_hooks_, start_pos,
-      start_pos + static_cast<std::uint32_t>(batch_size));
+  const std::uint32_t kv_needed =
+      is_shared_prefix
+          ? (shared_plan->pin_len +
+             static_cast<std::uint32_t>(shared_plan->max_suffix_len))
+          : (start_pos + static_cast<std::uint32_t>(batch_size));
+  arena_.EnsureKvRows(kv_needed);
+  std::optional<models::qwen::ContinuationWrite> write;
+  if (!is_shared_prefix) {
+    write.emplace(continuation_hooks_, start_pos,
+                  start_pos + static_cast<std::uint32_t>(batch_size));
+  }
   auto scratch = arena_.GetScratchView(batch_size);
   const auto attention_workspace =
       arena_.GetScratchView(arena_.GetMaxBatch()).ffn;
+  const bool capture_hidden_active =
+      !is_shared_prefix && capture_prompt_hidden_;
   const std::size_t target_layer_count = arena_.GetTargetLayerCapture().size();
   const std::size_t prompt_capture_offset = h_prompt_hidden_.Size();
-  if (capture_prompt_hidden_ && target_layer_count > 0) {
+  if (capture_hidden_active && target_layer_count > 0) {
     h_prompt_hidden_.Resize(prompt_capture_offset +
                             batch_size * target_layer_count * hidden_size);
   }
@@ -128,8 +229,10 @@ tokenization::TokenId QwenGpuExecutor::ForwardPromptChunkImpl(
       scratch.decode.prompt_tokens.data(), scratch.decode.hidden.data(),
       batch_size, hidden_size, arena_.stream);
 
-  vision_input_.Inject(scratch.decode.hidden.data(), start_pos, batch_size,
-                       hidden_size, 1, arena_.stream);
+  if (!is_shared_prefix) {
+    vision_input_.Inject(scratch.decode.hidden.data(), start_pos, batch_size,
+                         hidden_size, 1, arena_.stream);
+  }
 
   const bool half_prefill = UseQwen27bFp16Prefill(weights_);
   const auto gemm_weight = [&](const models::QwenTensorRef& w,
@@ -236,8 +339,8 @@ tokenization::TokenId QwenGpuExecutor::ForwardPromptChunkImpl(
     // Keep its original 256-token GEMM tile, including the original tail mask
     // and FP16 rounding boundaries.
     const bool final_output_tile =
-        half_prefill && l + 1 == config.num_layers &&
-        (!capture_prompt_hidden_ ||
+        !is_shared_prefix && half_prefill && l + 1 == config.num_layers &&
+        (!capture_hidden_active ||
          (target_layer_count != 0 &&
           !arena_.GetTargetLayerCaptureIndex(l).has_value()));
     const std::size_t output_first_row =
@@ -356,28 +459,7 @@ tokenization::TokenId QwenGpuExecutor::ForwardPromptChunkImpl(
       const std::size_t total_k = arena_.GetAttentionKvPlaneElements();
       const std::uint32_t attn_layer_idx = l / config.full_attention_interval;
 
-      // QK-Norm + RoPE + KV-cache write fused into one kernel
-      // (opt-c010-qk-rope-kv). The unfused chain stays wired behind the policy
-      // toggle as the independent reference.
-      const bool fused_qknorm_rope_kv =
-          route_plan.fuse_qk_norm_rope_kv &&
-          detail::IsFusedQkNormSupported(config.head_dim);
-      if (fused_qknorm_rope_kv) {
-        LaunchBatchedFusedQKNormRoPEKvWrite(
-            arena_.d_q, arena_.d_k, arena_.d_v,
-            static_cast<const float*>(layer.attn_q_norm.data),
-            static_cast<const float*>(layer.attn_k_norm.data), arena_.d_q,
-            arena_.d_k, arena_.d_kv_cache,
-            OffsetIfPresent(arena_.d_kv_cache, total_k),
-            arena_.d_attention_kv_f16,
-            OffsetIfPresent(
-                static_cast<std::uint16_t*>(arena_.d_attention_kv_f16),
-                total_k),
-            attn_layer_idx, start_pos, batch_size, arena_.GetMaxContext(),
-            config.num_attention_heads, config.num_key_value_heads,
-            config.head_dim, config.rotary_dim, config.rope_theta, eps,
-            arena_.stream, vision_input_.rope());
-      } else {
+      if (is_shared_prefix) {
         if (!layer.attn_q_norm.empty()) {
           LaunchBatchedPerHeadRMSNorm(
               arena_.d_q, static_cast<const float*>(layer.attn_q_norm.data),
@@ -390,87 +472,254 @@ tokenization::TokenId QwenGpuExecutor::ForwardPromptChunkImpl(
               arena_.d_k, batch_size, config.num_key_value_heads,
               config.head_dim, eps, arena_.stream);
         }
+        for (const auto& seg : shared_plan->segments) {
+          LaunchBatchedRoPE(
+              arena_.d_q + (seg.row_offset * attention_size),
+              arena_.d_k + (seg.row_offset * kv_size), seg.length,
+              config.num_attention_heads, config.num_key_value_heads,
+              config.head_dim, config.rotary_dim, shared_plan->pin_len,
+              config.rope_theta, arena_.stream, vision_input_.rope());
+        }
 
-        LaunchBatchedRoPE(
-            arena_.d_q, arena_.d_k, batch_size, config.num_attention_heads,
-            config.num_key_value_heads, config.head_dim, config.rotary_dim,
-            start_pos, config.rope_theta, arena_.stream, vision_input_.rope());
-      }
+        const std::size_t ffn_scratch_floats =
+            static_cast<std::size_t>(arena_.GetMaxBatch()) * intermediate_size;
+        const bool can_hydragen =
+            shared_plan->pin_len > 0 && shared_plan->segments.size() >= 2 &&
+            arena_.d_kv_cache == nullptr &&
+            arena_.d_attention_kv_f16 != nullptr &&
+            detail::IsWmmaAttentionShape(config.num_attention_heads,
+                                         config.num_key_value_heads,
+                                         config.head_dim) &&
+            shared_plan->pin_len <= arena_.GetMaxContext() &&
+            batch_size * attention_size <= ffn_scratch_floats &&
+            static_cast<std::size_t>(config.num_attention_heads) *
+                    (batch_size + shared_plan->max_suffix_len) <=
+                ffn_scratch_floats;
 
-      const std::size_t visible_context =
-          static_cast<std::size_t>(start_pos) + batch_size;
-      // One masked WMMA pass covers the visible prefix and causal diagonal.
-      // Unsupported shapes use the tiled or scalar fallback below.
-      // opt-c180-kv-resync: the fused QK-norm/RoPE kernel above already wrote
-      // this chunk's K and V into the selected canonical cache plane. Earlier
-      // chunks and all three decode paths maintain that same plane. The
-      // attention launcher's own pack pass would therefore rewrite identical
-      // bytes, and an FP16 prefix sync would reconvert a prefix that already
-      // matches -- work that grows linearly with depth. The unfused fallback
-      // below only applies RoPE in place and never touches the cache, so it
-      // still needs the pack.
-      const bool kv_already_written = fused_qknorm_rope_kv;
-      const bool wmma_attention = LaunchQwenWmmaAttention(
-          arena_.d_q, arena_.d_k, arena_.d_v, arena_.d_ssm_gate,
-          arena_.d_kv_cache, OffsetIfPresent(arena_.d_kv_cache, total_k),
-          arena_.d_attention_kv_f16,
-          OffsetIfPresent(
-              static_cast<std::uint16_t*>(arena_.d_attention_kv_f16), total_k),
-          arena_.d_ssm_out, attn_layer_idx, start_pos, batch_size,
-          arena_.GetMaxContext(), config.num_attention_heads,
-          config.num_key_value_heads, config.head_dim, arena_.stream,
-          /*lse_out=*/nullptr, /*key_begin=*/0,
-          /*skip_kv_write=*/kv_already_written, attention_workspace.gate,
-          attention_workspace.up, output_first_row);
-      if (wmma_attention) {
-        detail::EmitAttentionDispatch("prefill_wmma", "");
-      }
-
-      if (!wmma_attention) {
-        bool tiled_attention = false;
-        detail::DispatchPrefillAttention(
-            visible_context,
-            [&] {
-              tiled_attention = LaunchBatchedAttentionTile(
-                  arena_.d_q, arena_.d_k, arena_.d_v, arena_.d_ssm_gate,
-                  arena_.d_kv_cache,
-                  OffsetIfPresent(arena_.d_kv_cache, total_k),
-                  arena_.d_attention_kv_f16,
-                  OffsetIfPresent(
-                      static_cast<std::uint16_t*>(arena_.d_attention_kv_f16),
-                      total_k),
-                  arena_.d_ssm_out, attn_layer_idx, start_pos, batch_size,
-                  arena_.GetMaxContext(), config.num_attention_heads,
-                  config.num_key_value_heads, config.head_dim, arena_.stream);
-              return tiled_attention;
-            },
-            [&] {
-              LaunchBatchedAttention(
-                  arena_.d_q, arena_.d_k, arena_.d_v, arena_.d_ssm_gate,
-                  arena_.d_kv_cache,
-                  OffsetIfPresent(arena_.d_kv_cache, total_k),
-                  arena_.d_attention_kv_f16,
-                  OffsetIfPresent(
-                      static_cast<std::uint16_t*>(arena_.d_attention_kv_f16),
-                      total_k),
-                  arena_.d_ssm_out, attn_layer_idx, start_pos, batch_size,
+        bool hydragen_done = false;
+        if (can_hydragen) {
+          float* const d_o_prefix = arena_.d_ffn_gate;
+          float* const d_lse_prefix = arena_.d_ffn_up;
+          float* const d_lse_suffix =
+              arena_.d_ffn_up +
+              (static_cast<std::size_t>(config.num_attention_heads) *
+               batch_size);
+          auto* const v_cache_f16 = OffsetIfPresent(
+              static_cast<std::uint16_t*>(arena_.d_attention_kv_f16), total_k);
+          // Shared prefix pass: read [0, pin_len) once across all packed
+          // suffix queries via WMMA lse_out, leaving pinned KV untouched.
+          if (LaunchQwenWmmaAttention(
+                  arena_.d_q, nullptr, nullptr, nullptr, nullptr, nullptr,
+                  arena_.d_attention_kv_f16, v_cache_f16, d_o_prefix,
+                  attn_layer_idx, shared_plan->pin_len, batch_size,
                   arena_.GetMaxContext(), config.num_attention_heads,
                   config.num_key_value_heads, config.head_dim, arena_.stream,
-                  fused_qknorm_rope_kv);
-            });
-        if (tiled_attention) {
-          detail::EmitAttentionDispatch("prefill_tiled", "");
-        } else if (!detail::BatchedAttentionScoresFitLds(visible_context)) {
-          detail::EmitAttentionDispatch(
-              arena_.d_kv_cache != nullptr ? "prefill_online_fp32"
-                                           : "prefill_online_fp16",
-              "prefill_baseline: score_rows_exceed_lds");
+                  d_lse_prefix, /*key_begin=*/0, /*skip_kv_write=*/true,
+                  /*packed_k_workspace=*/{}, /*packed_v_workspace=*/{},
+                  /*first_query=*/0, /*key_end=*/shared_plan->pin_len)) {
+            detail::EmitAttentionDispatch("prefill_wmma_hydragen_prefix", "");
+            for (const auto& seg : shared_plan->segments) {
+              const std::size_t q_off = seg.row_offset * attention_size;
+              const std::size_t kv_off = seg.row_offset * kv_size;
+              const bool suffix_ok = LaunchQwenWmmaAttention(
+                  arena_.d_q + q_off, arena_.d_k + kv_off, arena_.d_v + kv_off,
+                  nullptr, nullptr, nullptr, arena_.d_attention_kv_f16,
+                  v_cache_f16, arena_.d_ssm_out + q_off, attn_layer_idx,
+                  shared_plan->pin_len, seg.length, arena_.GetMaxContext(),
+                  config.num_attention_heads, config.num_key_value_heads,
+                  config.head_dim, arena_.stream, d_lse_suffix,
+                  /*key_begin=*/shared_plan->pin_len, /*skip_kv_write=*/false);
+              if (!suffix_ok) {
+                throw std::logic_error(
+                    "shared-prefix suffix WMMA attention failed unexpectedly");
+              }
+              LaunchMergePrefixSuffixAttention(
+                  d_o_prefix + q_off, d_lse_prefix, batch_size, seg.row_offset,
+                  arena_.d_ssm_out + q_off, d_lse_suffix,
+                  arena_.d_ssm_gate + q_off, arena_.d_ssm_out + q_off,
+                  seg.length, config.num_attention_heads, config.head_dim,
+                  arena_.stream);
+            }
+            hydragen_done = true;
+          }
+        }
+        if (!hydragen_done) {
+          for (const auto& seg : shared_plan->segments) {
+            const std::size_t q_off = seg.row_offset * attention_size;
+            const std::size_t kv_off = seg.row_offset * kv_size;
+            const std::size_t seg_visible =
+                static_cast<std::size_t>(shared_plan->pin_len) + seg.length;
+            const bool wmma_ok = LaunchQwenWmmaAttention(
+                arena_.d_q + q_off, arena_.d_k + kv_off, arena_.d_v + kv_off,
+                arena_.d_ssm_gate + q_off, arena_.d_kv_cache,
+                OffsetIfPresent(arena_.d_kv_cache, total_k),
+                arena_.d_attention_kv_f16,
+                OffsetIfPresent(
+                    static_cast<std::uint16_t*>(arena_.d_attention_kv_f16),
+                    total_k),
+                arena_.d_ssm_out + q_off, attn_layer_idx, shared_plan->pin_len,
+                seg.length, arena_.GetMaxContext(), config.num_attention_heads,
+                config.num_key_value_heads, config.head_dim, arena_.stream,
+                /*lse_out=*/nullptr, /*key_begin=*/0, /*skip_kv_write=*/false);
+            if (!wmma_ok) {
+              bool tiled_ok = false;
+              detail::DispatchPrefillAttention(
+                  seg_visible,
+                  [&] {
+                    tiled_ok = LaunchBatchedAttentionTile(
+                        arena_.d_q + q_off, arena_.d_k + kv_off,
+                        arena_.d_v + kv_off, arena_.d_ssm_gate + q_off,
+                        arena_.d_kv_cache,
+                        OffsetIfPresent(arena_.d_kv_cache, total_k),
+                        arena_.d_attention_kv_f16,
+                        OffsetIfPresent(static_cast<std::uint16_t*>(
+                                            arena_.d_attention_kv_f16),
+                                        total_k),
+                        arena_.d_ssm_out + q_off, attn_layer_idx,
+                        shared_plan->pin_len, seg.length,
+                        arena_.GetMaxContext(), config.num_attention_heads,
+                        config.num_key_value_heads, config.head_dim,
+                        arena_.stream);
+                    return tiled_ok;
+                  },
+                  [&] {
+                    LaunchBatchedAttention(
+                        arena_.d_q + q_off, arena_.d_k + kv_off,
+                        arena_.d_v + kv_off, arena_.d_ssm_gate + q_off,
+                        arena_.d_kv_cache,
+                        OffsetIfPresent(arena_.d_kv_cache, total_k),
+                        arena_.d_attention_kv_f16,
+                        OffsetIfPresent(static_cast<std::uint16_t*>(
+                                            arena_.d_attention_kv_f16),
+                                        total_k),
+                        arena_.d_ssm_out + q_off, attn_layer_idx,
+                        shared_plan->pin_len, seg.length,
+                        arena_.GetMaxContext(), config.num_attention_heads,
+                        config.num_key_value_heads, config.head_dim,
+                        arena_.stream, /*skip_kv_write=*/false);
+                  });
+            }
+          }
+        }
+      } else {
+        // QK-Norm + RoPE + KV-cache write fused into one kernel
+        // (opt-c010-qk-rope-kv). The unfused chain stays wired behind the
+        // policy toggle as the independent reference.
+        const bool fused_qknorm_rope_kv =
+            route_plan.fuse_qk_norm_rope_kv &&
+            detail::IsFusedQkNormSupported(config.head_dim);
+        if (fused_qknorm_rope_kv) {
+          LaunchBatchedFusedQKNormRoPEKvWrite(
+              arena_.d_q, arena_.d_k, arena_.d_v,
+              static_cast<const float*>(layer.attn_q_norm.data),
+              static_cast<const float*>(layer.attn_k_norm.data), arena_.d_q,
+              arena_.d_k, arena_.d_kv_cache,
+              OffsetIfPresent(arena_.d_kv_cache, total_k),
+              arena_.d_attention_kv_f16,
+              OffsetIfPresent(
+                  static_cast<std::uint16_t*>(arena_.d_attention_kv_f16),
+                  total_k),
+              attn_layer_idx, start_pos, batch_size, arena_.GetMaxContext(),
+              config.num_attention_heads, config.num_key_value_heads,
+              config.head_dim, config.rotary_dim, config.rope_theta, eps,
+              arena_.stream, vision_input_.rope());
         } else {
-          detail::EmitAttentionDispatch(
-              "prefill_baseline",
-              detail::ShouldAttemptOptimizedAttention(visible_context)
-                  ? "prefill_tiled: rejected"
-                  : "prefill_tiled: below_threshold");
+          if (!layer.attn_q_norm.empty()) {
+            LaunchBatchedPerHeadRMSNorm(
+                arena_.d_q, static_cast<const float*>(layer.attn_q_norm.data),
+                arena_.d_q, batch_size, config.num_attention_heads,
+                config.head_dim, eps, arena_.stream);
+          }
+          if (!layer.attn_k_norm.empty()) {
+            LaunchBatchedPerHeadRMSNorm(
+                arena_.d_k, static_cast<const float*>(layer.attn_k_norm.data),
+                arena_.d_k, batch_size, config.num_key_value_heads,
+                config.head_dim, eps, arena_.stream);
+          }
+
+          LaunchBatchedRoPE(arena_.d_q, arena_.d_k, batch_size,
+                            config.num_attention_heads,
+                            config.num_key_value_heads, config.head_dim,
+                            config.rotary_dim, start_pos, config.rope_theta,
+                            arena_.stream, vision_input_.rope());
+        }
+
+        const std::size_t visible_context =
+            static_cast<std::size_t>(start_pos) + batch_size;
+        // One masked WMMA pass covers the visible prefix and causal diagonal.
+        // Unsupported shapes use the tiled or scalar fallback below.
+        // opt-c180-kv-resync: the fused QK-norm/RoPE kernel above already wrote
+        // this chunk's K and V into the selected canonical cache plane. Earlier
+        // chunks and all three decode paths maintain that same plane. The
+        // attention launcher's own pack pass would therefore rewrite identical
+        // bytes, and an FP16 prefix sync would reconvert a prefix that already
+        // matches -- work that grows linearly with depth. The unfused fallback
+        // below only applies RoPE in place and never touches the cache, so it
+        // still needs the pack.
+        const bool kv_already_written = fused_qknorm_rope_kv;
+        const bool wmma_attention = LaunchQwenWmmaAttention(
+            arena_.d_q, arena_.d_k, arena_.d_v, arena_.d_ssm_gate,
+            arena_.d_kv_cache, OffsetIfPresent(arena_.d_kv_cache, total_k),
+            arena_.d_attention_kv_f16,
+            OffsetIfPresent(
+                static_cast<std::uint16_t*>(arena_.d_attention_kv_f16),
+                total_k),
+            arena_.d_ssm_out, attn_layer_idx, start_pos, batch_size,
+            arena_.GetMaxContext(), config.num_attention_heads,
+            config.num_key_value_heads, config.head_dim, arena_.stream,
+            /*lse_out=*/nullptr, /*key_begin=*/0,
+            /*skip_kv_write=*/kv_already_written, attention_workspace.gate,
+            attention_workspace.up, output_first_row);
+        if (wmma_attention) {
+          detail::EmitAttentionDispatch("prefill_wmma", "");
+        }
+
+        if (!wmma_attention) {
+          bool tiled_attention = false;
+          detail::DispatchPrefillAttention(
+              visible_context,
+              [&] {
+                tiled_attention = LaunchBatchedAttentionTile(
+                    arena_.d_q, arena_.d_k, arena_.d_v, arena_.d_ssm_gate,
+                    arena_.d_kv_cache,
+                    OffsetIfPresent(arena_.d_kv_cache, total_k),
+                    arena_.d_attention_kv_f16,
+                    OffsetIfPresent(
+                        static_cast<std::uint16_t*>(arena_.d_attention_kv_f16),
+                        total_k),
+                    arena_.d_ssm_out, attn_layer_idx, start_pos, batch_size,
+                    arena_.GetMaxContext(), config.num_attention_heads,
+                    config.num_key_value_heads, config.head_dim, arena_.stream);
+                return tiled_attention;
+              },
+              [&] {
+                LaunchBatchedAttention(
+                    arena_.d_q, arena_.d_k, arena_.d_v, arena_.d_ssm_gate,
+                    arena_.d_kv_cache,
+                    OffsetIfPresent(arena_.d_kv_cache, total_k),
+                    arena_.d_attention_kv_f16,
+                    OffsetIfPresent(
+                        static_cast<std::uint16_t*>(arena_.d_attention_kv_f16),
+                        total_k),
+                    arena_.d_ssm_out, attn_layer_idx, start_pos, batch_size,
+                    arena_.GetMaxContext(), config.num_attention_heads,
+                    config.num_key_value_heads, config.head_dim, arena_.stream,
+                    fused_qknorm_rope_kv);
+              });
+          if (tiled_attention) {
+            detail::EmitAttentionDispatch("prefill_tiled", "");
+          } else if (!detail::BatchedAttentionScoresFitLds(visible_context)) {
+            detail::EmitAttentionDispatch(
+                arena_.d_kv_cache != nullptr ? "prefill_online_fp32"
+                                             : "prefill_online_fp16",
+                "prefill_baseline: score_rows_exceed_lds");
+          } else {
+            detail::EmitAttentionDispatch(
+                "prefill_baseline",
+                detail::ShouldAttemptOptimizedAttention(visible_context)
+                    ? "prefill_tiled: rejected"
+                    : "prefill_tiled: below_threshold");
+          }
         }
       }
 
@@ -533,7 +782,7 @@ tokenization::TokenId QwenGpuExecutor::ForwardPromptChunkImpl(
       add_input(kLoraSsmGate, arena_.d_ssm_gate, batch_size);
       add_input(kLoraSsmAlpha, arena_.d_alpha_buf, batch_size);
       add_input(kLoraSsmBeta, arena_.d_beta_buf, batch_size);
-      if (arena_.IsSsmReplayCaptureActive()) {
+      if (!is_shared_prefix && arena_.IsSsmReplayCaptureActive()) {
         LaunchCaptureBatchedSsmReplay(
             arena_.d_ssm_qkv, arena_.d_alpha_buf, arena_.d_beta_buf,
             arena_.GetSsmReplayCapture(), config.SsmLayerIndex(l), start_pos,
@@ -545,7 +794,7 @@ tokenization::TokenId QwenGpuExecutor::ForwardPromptChunkImpl(
       // A side-path update reads the FP32 activation, so a patched layer
       // keeps the FP32 epilogue and quantizes from it.
       const bool ssm_epilogue_q8 =
-          reads_q8_act(layer.ssm_out) &&
+          !is_shared_prefix && reads_q8_act(layer.ssm_out) &&
           (!Adapted || lora_->sites[LoraSite(l, kLoraMixerOut)].empty()) &&
           IsFusedSSMEpilogueQuantizeQ8_1Supported(config.SsmValueSize(),
                                                   ssm_inner_size);
@@ -554,7 +803,45 @@ tokenization::TokenId QwenGpuExecutor::ForwardPromptChunkImpl(
                                       config.SsmValueSize()),
           arena_.d_ssm_kq_scales != nullptr &&
               arena_.d_ssm_alpha_beta != nullptr);
-      if (ssm_row_split) {
+      if (is_shared_prefix) {
+        // Each suffix starts from the pinned recurrent state and writes its
+        // transient end state to the scratch buffer without mutating pinned.
+        for (const auto& seg : shared_plan->segments) {
+          const std::size_t qkv_off = seg.row_offset * ssm_qkv_size;
+          const std::size_t ab_off = seg.row_offset * time_step_rank;
+          const std::size_t out_off = seg.row_offset * ssm_inner_size;
+          if (ssm_row_split) {
+            LaunchBatchedSSMConvRecurrenceRowSplit(
+                arena_.d_ssm_qkv + qkv_off,
+                static_cast<const float*>(layer.ssm_conv1d.data),
+                recurrent_state, arena_.d_conv_out, arena_.d_alpha_buf + ab_off,
+                arena_.d_beta_buf + ab_off,
+                static_cast<const float*>(layer.ssm_a.data),
+                static_cast<const float*>(layer.ssm_dt.data),
+                static_cast<const float*>(layer.ssm_norm.data),
+                arena_.d_ssm_gate + out_off, arena_.d_ssm_out + out_off,
+                nullptr, arena_.d_ssm_kq_scales, arena_.d_ssm_alpha_beta,
+                config.SsmLayerIndex(l), seg.length, ssm_qkv_size,
+                config.ssm_group_count, config.ssm_time_step_rank,
+                config.ssm_state_size, config.SsmValueSize(), arena_.stream,
+                arena_.GetRecurrentStateStorage(), nullptr);
+          } else {
+            LaunchBatchedSSMConvRecurrence(
+                arena_.d_ssm_qkv + qkv_off,
+                static_cast<const float*>(layer.ssm_conv1d.data),
+                recurrent_state, arena_.d_conv_out, arena_.d_alpha_buf + ab_off,
+                arena_.d_beta_buf + ab_off,
+                static_cast<const float*>(layer.ssm_a.data),
+                static_cast<const float*>(layer.ssm_dt.data),
+                static_cast<const float*>(layer.ssm_norm.data),
+                arena_.d_ssm_gate + out_off, arena_.d_ssm_out + out_off,
+                config.SsmLayerIndex(l), seg.length, ssm_qkv_size,
+                config.ssm_group_count, config.ssm_time_step_rank,
+                config.ssm_state_size, config.SsmValueSize(), arena_.stream,
+                arena_.GetRecurrentStateStorage());
+          }
+        }
+      } else if (ssm_row_split) {
         LaunchBatchedSSMConvRecurrenceRowSplit(
             arena_.d_ssm_qkv, static_cast<const float*>(layer.ssm_conv1d.data),
             recurrent_state, arena_.d_conv_out, arena_.d_alpha_buf,
@@ -583,7 +870,7 @@ tokenization::TokenId QwenGpuExecutor::ForwardPromptChunkImpl(
       }
 
       if (half_prefill) {
-        if (!ssm_row_split) {
+        if (is_shared_prefix || !ssm_row_split) {
           LaunchFloatToFp16(arena_.d_ssm_out, arena_.d_scratch_bf16,
                             batch_size * ssm_inner_size, arena_.stream);
         }
@@ -789,7 +1076,7 @@ tokenization::TokenId QwenGpuExecutor::ForwardPromptChunkImpl(
                                  arena_.stream);
     }
 
-    if (capture_prompt_hidden_) {
+    if (capture_hidden_active) {
       if (const auto tap_index = arena_.GetTargetLayerCaptureIndex(l);
           tap_index.has_value()) {
         float* destination = h_prompt_hidden_.Data() + prompt_capture_offset +
@@ -808,7 +1095,23 @@ tokenization::TokenId QwenGpuExecutor::ForwardPromptChunkImpl(
     }
   }
 
-  if (capture_prompt_hidden_) {
+  if (is_shared_prefix) {
+    if (shared_plan->final_hiddens != nullptr) {
+      const std::size_t row_bytes = hidden_size * sizeof(float);
+      for (std::size_t i = 0; i < shared_plan->segments.size(); ++i) {
+        const auto& seg = shared_plan->segments[i];
+        const std::size_t last_row = seg.row_offset + seg.length - 1;
+        HIP_CHECK(hipMemcpyAsync(
+            shared_plan->final_hiddens->data() + (i * hidden_size),
+            scratch.decode.hidden.data() + (last_row * hidden_size), row_bytes,
+            hipMemcpyDeviceToHost, arena_.stream));
+      }
+      HIP_CHECK(hipStreamSynchronize(arena_.stream));
+    }
+    return 0;
+  }
+
+  if (capture_hidden_active) {
     if (target_layer_count == 0) {
       const std::size_t old_size = h_prompt_hidden_.Size();
       const std::size_t chunk_elements = batch_size * hidden_size;
@@ -823,7 +1126,7 @@ tokenization::TokenId QwenGpuExecutor::ForwardPromptChunkImpl(
   last_hidden_offset_ = (batch_size - 1) * hidden_size;
 
   if (!compute_logits) {
-    write.Commit(start_pos + static_cast<std::uint32_t>(batch_size), false);
+    write->Commit(start_pos + static_cast<std::uint32_t>(batch_size), false);
     return 0;
   }
 
@@ -854,7 +1157,7 @@ tokenization::TokenId QwenGpuExecutor::ForwardPromptChunkImpl(
   HIP_CHECK(hipStreamSynchronize(arena_.stream));
 
   const auto result = CheckedSampleToken(next_token_id, config.vocab_size);
-  write.Commit(start_pos + static_cast<std::uint32_t>(batch_size), true);
+  write->Commit(start_pos + static_cast<std::uint32_t>(batch_size), true);
   return result;
 }
 

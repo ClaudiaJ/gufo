@@ -7,3 +7,8 @@ gufo_add_test(ggml_gemm_parity_test
   SOURCES ggml_gemm_parity_test.cpp
   LIBS gufo_core
   LABELS cpu core quant)
+
+gufo_add_test(kv_codec_test
+  SOURCES kv_codec_test.cpp
+  LIBS gufo_core
+  LABELS cpu core quant kv)

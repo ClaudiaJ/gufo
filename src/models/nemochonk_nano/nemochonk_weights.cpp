@@ -30,7 +30,9 @@ public:
         Fail("missing tensor " + name);
       return nullptr;
     }
-    if (t->type != type)
+    const bool bf16_as_f32 =
+        type == GgmlType::kF32 && t->type == GgmlType::kBF16;
+    if (t->type != type && !bf16_as_f32)
       return Fail(name + " is " + std::string(core::ToString(t->type)) +
                   ", expected " + std::string(core::ToString(type)));
     std::vector<std::uint64_t> d(t->dimensions);

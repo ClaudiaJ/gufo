@@ -85,10 +85,13 @@ gufo_extension_target(
   LINK_LIBRARIES gufo_nemochonk_nano
 )
 
-# Device side: engine, kernels, cache adapter, runner, provider.
+# Device side: engine, kernels, cache adapter, runner, provider, engram graft.
+find_package(OpenMP)
+set(GUFO_ENGRAM_SIDECAR_DIR "${PROJECT_SOURCE_DIR}/../engram_sidecar")
 gufo_extension_target(
   NAME gufo_nemochonk_nano_hip
   SOURCES
+    engram_graft.cpp
     nemochonk_cache_adapter.cpp
     nemochonk_coupled.cpp
     nemochonk_engine.cpp
@@ -97,22 +100,41 @@ gufo_extension_target(
     nemochonk_runner.cpp
     nemochonk_speculative.cpp
     nemochonk_state_layout.cpp
+    "${GUFO_ENGRAM_SIDECAR_DIR}/src/sidecar.cpp"
+    "${GUFO_ENGRAM_SIDECAR_DIR}/src/ds41_tokenizer.cpp"
   LINK_LIBRARIES
     gufo_nemochonk_nano
     gufo_ext_runtime
     gufo_ext_core
     gufo_ext_cache
     gufo_ext_hip
+    gufo_npu
     hip::host
+    roc::hipblas
+    ICU::uc
     Threads::Threads
 )
 if(TARGET gufo_nemochonk_nano_hip)
+  if(OpenMP_CXX_FOUND)
+    target_link_libraries(gufo_nemochonk_nano_hip PRIVATE OpenMP::OpenMP_CXX)
+  endif()
+  find_path(LIBURING_INCLUDE_DIR liburing.h)
+  find_library(LIBURING_LIBRARY uring)
+  if(LIBURING_INCLUDE_DIR AND LIBURING_LIBRARY)
+    message(STATUS "nemochonk_nano: enabling io_uring for Engram sidecar (${LIBURING_LIBRARY})")
+    target_compile_definitions(gufo_nemochonk_nano_hip PRIVATE GUFO_ENGRAM_HAS_IO_URING=1)
+    target_include_directories(gufo_nemochonk_nano_hip PRIVATE "${LIBURING_INCLUDE_DIR}")
+    target_link_libraries(gufo_nemochonk_nano_hip PRIVATE "${LIBURING_LIBRARY}")
+  endif()
+  target_include_directories(gufo_nemochonk_nano_hip PRIVATE
+    "${GUFO_ENGRAM_SIDECAR_DIR}/include")
   # No -ffast-math: the kernels' fixed summation orders are what make a row's
   # result independent of the rows sharing its launch.
   gufo_extension_hip_sources(gufo_nemochonk_nano_hip
     SOURCES
       hip/nemochonk_coupled.hip
       hip/nemochonk_draft_head.hip
+      hip/nemochonk_engram.hip
       hip/nemochonk_head_screen.hip
       hip/nemochonk_kernels.hip
       hip/nemochonk_mega_batch.hip
@@ -320,6 +342,20 @@ gufo_extension_target(
 if(TARGET nemochonk_nano_indexer_test)
   add_test(NAME nemochonk_nano.indexer COMMAND nemochonk_nano_indexer_test)
   set_tests_properties(nemochonk_nano.indexer PROPERTIES
+    LABELS "gpu;hip;rdna35;nemochonk-nano;nemochonk-nano-gpu")
+endif()
+
+# GPU test: quantized MQA KV cache codecs (f16, q8_0, q8_0_q4_0, q4_0) across
+# StoreKvRows, MqaProjEpilogue, AttentionSplitCombine, Attention, and
+# AttentionPrefill. No model.
+gufo_extension_target(
+  NAME nemochonk_nano_kv_codec_test
+  SOURCES tests/nemochonk_kv_codec_test.cpp
+  LINK_LIBRARIES gufo_nemochonk_nano_hip hip::host
+)
+if(TARGET nemochonk_nano_kv_codec_test)
+  add_test(NAME nemochonk_nano.kv_codec COMMAND nemochonk_nano_kv_codec_test)
+  set_tests_properties(nemochonk_nano.kv_codec PROPERTIES
     LABELS "gpu;hip;rdna35;nemochonk-nano;nemochonk-nano-gpu")
 endif()
 

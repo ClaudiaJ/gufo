@@ -115,7 +115,8 @@ NemoChonkCacheAdapter::NemoChonkCacheAdapter(
     std::shared_ptr<EngineAccess> access, cache::Identity identity,
     bool durable)
     : access_(std::move(access)),
-      layout_(access_->engine->config(), access_->engine->has_mtp()),
+      layout_(access_->engine->config(), access_->engine->has_mtp(),
+              access_->engine->kv_codec()),
       identity_(std::move(identity)),
       durable_(durable) {
   if (identity_.empty())
@@ -254,6 +255,10 @@ void NemoChonkCacheAdapter::CapturePrivateInto(
       m.mqa_blocks = layout_.mqa_blocks();
       m.gdp_blocks = layout_.gdp_blocks();
       m.mtp = layout_.mtp() ? 1U : 0U;
+      m.k_codec = static_cast<std::uint8_t>(layout_.kv_codec().k);
+      m.v_codec = static_cast<std::uint8_t>(layout_.kv_codec().v);
+      m.mtp_k_codec = static_cast<std::uint8_t>(layout_.kv_codec().mtp_k);
+      m.mtp_v_codec = static_cast<std::uint8_t>(layout_.kv_codec().mtp_v);
       std::memcpy(out.data(), reinterpret_cast<const std::byte*>(&m) + offset,
                   out.size());
       return;
@@ -498,11 +503,16 @@ bool NemoChonkCacheAdapter::Validate(
   }
   const std::size_t target = s.expected.front().valid_rows;
   const auto& m = s.meta;
+  const auto& kc = layout_.kv_codec();
   if (m.version != StateMeta::kVersion ||
       m.layout_version != kStateLayoutVersion || m.position != target ||
       m.mqa_blocks != layout_.mqa_blocks() ||
       m.gdp_blocks != layout_.gdp_blocks() || m.logits_valid > 1 ||
-      m.mtp != (layout_.mtp() ? 1U : 0U))
+      m.mtp != (layout_.mtp() ? 1U : 0U) ||
+      m.k_codec != static_cast<std::uint8_t>(kc.k) ||
+      m.v_codec != static_cast<std::uint8_t>(kc.v) ||
+      (layout_.mtp() && (m.mtp_k_codec != static_cast<std::uint8_t>(kc.mtp_k) ||
+                         m.mtp_v_codec != static_cast<std::uint8_t>(kc.mtp_v))))
     return refuse();
   try {
     SettleEngine();

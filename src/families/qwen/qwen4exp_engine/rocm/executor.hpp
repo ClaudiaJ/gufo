@@ -26,6 +26,7 @@
 #include <vector>
 
 #include "src/families/qwen/kernels/ops/token.hpp"
+#include "src/families/qwen/qwen4exp_engine/continuation_layout.hpp"
 #include "src/families/qwen/qwen4exp_engine/hidden_rows.hpp"
 #include "src/families/qwen/qwen4exp_engine/mtp_sampling.hpp"
 #include "src/families/qwen/qwen4exp_engine/qwen4exp_continuation_hooks.hpp"
@@ -203,8 +204,8 @@ private:
   };
   struct AttentionState {
     const qwen::vision::DeviceRope* rope{nullptr};
-    __half* k_cache{nullptr};  ///< [max_context][kv_heads*d]
-    __half* v_cache{nullptr};  ///< [max_context][kv_heads*d]
+    void* k_cache{nullptr};    ///< [max_context][kv_row_bytes(k_codec)]
+    void* v_cache{nullptr};    ///< [max_context][kv_row_bytes(v_codec)]
     float* index_k{nullptr};   ///< [index_capacity_][indexer_dim] raw ring
     __half* block_k{nullptr};  ///< [max_context/ratio][indexer_dim]
   };
@@ -222,8 +223,8 @@ private:
     qwen4exp_mmq_screen_selection screen[kScreenRows];
   };
   struct MtpState {
-    __half* k_cache{nullptr};
-    __half* v_cache{nullptr};
+    void* k_cache{nullptr};
+    void* v_cache{nullptr};
     float* index_k{nullptr};
     __half* block_k{nullptr};
     std::uint32_t blocks{0};
@@ -375,10 +376,13 @@ public:
   /// Writes `count` key rows from `first` as the native rotation would have
   /// written them, for a session whose factor is not 1. `pooled` selects the
   /// indexer block layout; `destination` holds only the requested rows.
-  void CopyNativeKeys(const Session& s, const __half* rows, std::uint32_t first,
+  void CopyNativeKeys(const Session& s, const void* rows, std::uint32_t first,
                       std::uint32_t count, bool pooled,
-                      const qwen::vision::DeviceRope* rope, __half* destination,
+                      const qwen::vision::DeviceRope* rope, void* destination,
                       hipStream_t stream, bool draft = false) const;
+  [[nodiscard]] const KvCodecSpec& kv_codec() const noexcept {
+    return kv_codec_;
+  }
 
   struct Options {
     /// The model's per-launch operator table (required).
@@ -419,6 +423,8 @@ public:
     /// Wide prefill passes keep the residual as BF16 between their combines
     /// (ModelTraits::bf16_prefill_residual).
     bool bf16_prefill_residual{false};
+    /// KV cache storage codecs for trunk and MTP attention caches.
+    KvCodecSpec kv_codec{};
     /// Reserve a rank vector per verification row in adapter-capable slots.
     bool text_lora{false};
     bool mixed_lora{false};
@@ -2213,6 +2219,7 @@ private:
   mutable bool defer_residual_{false};
   mutable bool res_deferred_{false};
   /// Set by GatedDense when s_.shexp_half holds the SwiGLU rows its F16
+  KvCodecSpec kv_codec_{};
   /// down projection reads.
   mutable bool shexp_half_ready_{false};
   // What s_.x_q8t / s_.x_half currently hold (input pointer, rows, cols,

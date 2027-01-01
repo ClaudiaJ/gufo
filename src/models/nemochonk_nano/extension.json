@@ -245,6 +245,13 @@
       ],
       "role": "test"
     },
+    "nemochonk_nano_kv_codec_test": {
+      "requires": [
+        "hip",
+        "testing"
+      ],
+      "role": "test"
+    },
     "nemochonk_nano_dense_test": {
       "requires": [
         "hip",

@@ -15,6 +15,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <gufo/ext/experimental/kv_codec.hpp>
 
 namespace gufo::models::nemochonk::hipk {
 
@@ -348,6 +349,12 @@ void GdpGateNorm(hipStream_t s, float* o, const float* gate, int ld_gate,
 void StoreF16Rows(hipStream_t s, const float* x, int ldx, __half* cache,
                   int dim, int pos0, int rows);
 
+/// Stores one F32 row per token into `cache` at rows [pos0, pos0 + rows)
+/// encoded in `codec` (`kF16`, `kQ8_0`, or `kQ4_0`; quantized codecs require
+/// `dim == 256`).
+void StoreKvRows(hipStream_t s, const float* x, int ldx, void* cache, int dim,
+                 int pos0, int rows, quant::kv_codec::RowCodec codec);
+
 /// Indexer scores: score[t][j] = sum_h (w[t][h] * w_scale) relu(q[t][h] .
 /// key[j]) for j <= pos0 + t (causal), -inf after. q [rows][4][128], w
 /// [rows][4], keys F16 [n_kv][128]. score row stride ld.
@@ -417,11 +424,13 @@ bool IndexerTopKDecodeFiltered(hipStream_t s, const float* q, const float* w,
 /// non-null, token t attends to keys sel[t][0..count[t]); otherwise to keys
 /// 0..pos0 + t. q rows have stride ldq; out [rows][16*256]. With `scratch` and
 /// `waits`, up to 16 rows run AttentionSplitCombine.
-void Attention(hipStream_t s, const float* q, int ldq, const __half* k_cache,
-               const __half* v_cache, int pos0, int rows,
-               const std::int32_t* sel, const std::int32_t* count, int sel_ld,
-               float* out, int ldo = 4096, float* scratch = nullptr,
-               int tree_mode = 0, const WaitBound& waits = {});
+void Attention(
+    hipStream_t s, const float* q, int ldq, const void* k_cache,
+    const void* v_cache, int pos0, int rows, const std::int32_t* sel,
+    const std::int32_t* count, int sel_ld, float* out, int ldo = 4096,
+    float* scratch = nullptr, int tree_mode = 0, const WaitBound& waits = {},
+    quant::kv_codec::RowCodec k_codec = quant::kv_codec::RowCodec::kF16,
+    quant::kv_codec::RowCodec v_codec = quant::kv_codec::RowCodec::kF16);
 
 /// Router: p = sigmoid(logits); the top 10 of p + bias (ties: lower id);
 /// weights = p / max(sum p, 6.1035e-5) * scale. ids/weights [rows][10].
@@ -504,4 +513,6 @@ bool TryPackMxfp4E2(hipStream_t s, Mxfp4Experts& w, int experts);
 /// F32 -> BF16 (round to nearest even); sets *inexact when any value changes.
 void ToBf16(hipStream_t s, const float* x, std::uint16_t* y, std::size_t n,
             int* inexact);
+/// BF16 -> F32 exact zero-extension.
+void Bf16ToF32(hipStream_t s, const std::uint16_t* x, float* y, std::size_t n);
 }  // namespace gufo::models::nemochonk::hipk

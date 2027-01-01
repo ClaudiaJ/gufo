@@ -287,18 +287,39 @@ public:
   const float* F32(Tensor t) {
     if (t == nullptr)
       return nullptr;
+    if (t->type == core::GgmlType::kBF16) {
+      const std::size_t n = t->ElementCount();
+      auto* dev = static_cast<float*>(Take(n * sizeof(float)));
+      Stage(t, [=, this](const void* raw) {
+        hipk::Bf16ToF32(s_, static_cast<const std::uint16_t*>(raw), dev, n);
+      });
+      return dev;
+    }
     void* dev = Take(t->size_bytes);
     Queue(t->data, t->size_bytes, dev);
     return static_cast<const float*>(dev);
   }
-  /// An F32 matrix held as BF16 when every value is a BF16 value (the
-  /// released routers are BF16 widened to F32), otherwise as F32.
+  /// An F32 or BF16 matrix held as BF16 when every value is a BF16 value (the
+  /// released routers are BF16 widened to F32, and some conversions keep BF16
+  /// directly), otherwise as F32.
   hipk::DenseMatrix Dense(Tensor t) {
     hipk::DenseMatrix m;
     m.k = static_cast<int>(t->dimensions[0]);
     m.n = static_cast<int>(t->ElementCount() / t->dimensions[0]);
-    void* dev = Take(t->size_bytes);
+    const std::size_t f32_bytes = t->type == core::GgmlType::kBF16
+                                      ? t->ElementCount() * sizeof(float)
+                                      : t->size_bytes;
+    void* dev = Take(f32_bytes);
     m.data = dev;
+    if (t->type == core::GgmlType::kBF16) {
+      Flush();
+      Queue(t->data, t->size_bytes, dev);
+      Flush();
+      m.bf16 = true;
+      Check(hipMemsetAsync(flag_, 0, sizeof(int), s_), "flag");
+      Pack12(m, static_cast<std::uint8_t*>(dev), f32_bytes);
+      return m;
+    }
     const std::size_t n = t->ElementCount();
     Flush();
     void* raw = staging_;
@@ -319,7 +340,7 @@ public:
       m.bf16 = false;
     } else {
       m.bf16 = true;
-      Pack12(m, static_cast<std::uint8_t*>(dev), t->size_bytes);
+      Pack12(m, static_cast<std::uint8_t*>(dev), f32_bytes);
     }
     Check(hipStreamSynchronize(s_), "router copy");
     return m;
@@ -417,8 +438,14 @@ private:
   std::vector<std::function<void()>> pending_;
 };
 
+/// Arena bytes reserved for an F32 or BF16-as-F32 tensor: F32 vectors widen
+/// BF16 to F32, and Dense() keeps BF16 in the lower half plus Pack12 in the
+/// upper half of that F32 room.
 std::size_t Bytes(Tensor t) {
-  return t == nullptr ? 0 : t->size_bytes;
+  if (t == nullptr)
+    return 0;
+  return t->type == core::GgmlType::kBF16 ? t->ElementCount() * sizeof(float)
+                                          : t->size_bytes;
 }
 
 /// Plans (`plan` true) or uploads one block. With `stream_experts` the
@@ -627,6 +654,7 @@ struct Engine::Scratch {
   RowRange final_rows[kMaxPassCheckpoints + 1]{};
   int final_ranges{-1};
   bool hc_read_ready{false};  // the previous block made this block's reads
+  bool hc_xa_f16{false};      // format of sc.xa when hc_read_ready is true
   // rlogits, ids, wts and lat outside the mixer's buffers (decode and
   // verification), and the block's routed experts queued on side_
   // (QueueExperts).
@@ -912,6 +940,7 @@ Engine::~Engine() {
     (void)hipStreamSynchronize(stream_);
   if (side_ != nullptr)  // a prefetch nothing waited for
     (void)hipStreamSynchronize(side_);
+  engram_.reset();
   ReleasePrefillScratch();
   expert_store_.reset();
   if (route_ev_ != nullptr)
@@ -989,6 +1018,19 @@ std::unique_ptr<Engine> Engine::Load(
       throw std::runtime_error(why);
     const TrunkWeights& w = *bound;
     e->config_ = w.config;
+    e->kv_codec_ = ParseKvCodecFromEnv();
+    if (!e->kv_codec_.IsDefaultF16()) {
+      server::Logger::Info(
+          "nemochonk",
+          "KV cache codec: trunk=" +
+              KvCodecName(e->kv_codec_.k, e->kv_codec_.v) + " (" +
+              std::to_string(KvRowBytes(e->kv_codec_.k)) + "/" +
+              std::to_string(KvRowBytes(e->kv_codec_.v)) + " B/row), mtp=" +
+              KvCodecName(e->kv_codec_.mtp_k, e->kv_codec_.mtp_v) + " (" +
+              std::to_string(KvRowBytes(e->kv_codec_.mtp_k)) + "/" +
+              std::to_string(KvRowBytes(e->kv_codec_.mtp_v)) +
+              " B/row), idx=f16 (256 B/row)");
+    }
     e->max_context_ = std::min<std::size_t>(
         max_context == 0 ? w.config.context_length : max_context,
         w.config.context_length);
@@ -1189,6 +1231,12 @@ std::unique_ptr<Engine> Engine::Load(
     Check(hipMemsetAsync(e->down_done_, 0, sizeof(unsigned), e->stream_),
           "down block count");
     Check(hipStreamSynchronize(e->stream_), "GDP decode counters");
+    {
+      std::string eerr;
+      e->engram_ = EngramGraft::CreateFromEnv(e->stream_, &eerr);
+      if (!eerr.empty())
+        throw std::runtime_error("nemochonk: engram graft: " + eerr);
+    }
     return e;
   } catch (const std::exception& ex) {
     if (error != nullptr)
@@ -1385,6 +1433,7 @@ Engine::Need Engine::Count(std::size_t weights, std::size_t mtp_weights,
                            bool stream, bool managed) const {
   Engine counter;
   counter.config_ = config_;
+  counter.kv_codec_ = kv_codec_;
   counter.max_context_ = max_context_;
   counter.blocks_ = blocks_;
   counter.gdp_blocks_ = gdp_blocks_;
@@ -1521,12 +1570,12 @@ Engine::StateLayout Engine::DeclareState() const {
   StateLayout L;
   using C = Config;
   const std::size_t ctx = max_context_;
+  const std::size_t k_row_bytes = KvRowBytes(kv_codec_.k);
+  const std::size_t v_row_bytes = KvRowBytes(kv_codec_.v);
   for (const auto& b : config_.blocks) {
     if (b.mixer == Mixer::kMqa) {
-      L.k.push_back(
-          L.state.Context({.row_bytes = C::kHeadDim * 2, .rows = ctx}));
-      L.v.push_back(
-          L.state.Context({.row_bytes = C::kHeadDim * 2, .rows = ctx}));
+      L.k.push_back(L.state.Context({.row_bytes = k_row_bytes, .rows = ctx}));
+      L.v.push_back(L.state.Context({.row_bytes = v_row_bytes, .rows = ctx}));
       L.idx.push_back(
           L.state.Context({.row_bytes = C::kIdxDim * 2, .rows = ctx}));
       L.gdp.push_back(0);
@@ -1545,8 +1594,10 @@ Engine::StateLayout Engine::DeclareState() const {
   L.lora_scratch = L.state.Fixed(hip::kLoraScratchBytes);
   L.lora_scratch_side = L.state.Fixed(hip::kLoraScratchBytes);
   if (mtp_loaded_) {
-    L.mtp_k = L.state.Context({.row_bytes = C::kHeadDim * 2, .rows = ctx});
-    L.mtp_v = L.state.Context({.row_bytes = C::kHeadDim * 2, .rows = ctx});
+    L.mtp_k = L.state.Context(
+        {.row_bytes = KvRowBytes(kv_codec_.mtp_k), .rows = ctx});
+    L.mtp_v = L.state.Context(
+        {.row_bytes = KvRowBytes(kv_codec_.mtp_v), .rows = ctx});
     L.mtp_idx = L.state.Context({.row_bytes = C::kIdxDim * 2, .rows = ctx});
     L.h_last = L.state.Fixed(static_cast<std::size_t>(C::kEmbd) * 4);
   }
@@ -1578,7 +1629,8 @@ std::unique_ptr<Session> Engine::NewSession() {
   s->gdp.resize(config_.blocks.size());
   for (std::size_t i = 0; i < config_.blocks.size(); ++i) {
     if (config_.blocks[i].mixer == Mixer::kMqa) {
-      s->mqa[i] = {st.data<__half>(layout.k[i]), st.data<__half>(layout.v[i]),
+      s->mqa[i] = {st.data<std::byte>(layout.k[i]),
+                   st.data<std::byte>(layout.v[i]),
                    st.data<__half>(layout.idx[i])};
       s->regions_.push_back(st.region(layout.k[i]));
       s->regions_.push_back(st.region(layout.v[i]));
@@ -1594,7 +1646,8 @@ std::unique_ptr<Session> Engine::NewSession() {
   s->lora_scratch_side_ = {st.data<float>(layout.lora_scratch_side),
                            hip::kLoraScratchFloats};
   if (mtp_loaded_) {
-    s->mtp = {st.data<__half>(layout.mtp_k), st.data<__half>(layout.mtp_v),
+    s->mtp = {st.data<std::byte>(layout.mtp_k),
+              st.data<std::byte>(layout.mtp_v),
               st.data<__half>(layout.mtp_idx)};
     s->mtp_regions_ = {st.region(layout.mtp_k), st.region(layout.mtp_v),
                        st.region(layout.mtp_idx)};
@@ -1902,22 +1955,24 @@ void Engine::MqaStoreKv(const DeviceBlock& b, Session::Mqa& m, Scratch& sc,
        hipk::Epilogue::kStore);
   }
   ApplyMqaLora(sc, lora, il, xa, rows, with_q);
+  const auto k_codec = il < 0 ? kv_codec_.mtp_k : kv_codec_.k;
+  const auto v_codec = il < 0 ? kv_codec_.mtp_v : kv_codec_.v;
   const int p0 = static_cast<int>(pos0);
   if (!sc.prefill) {
     hipk::MqaProjEpilogue(st, sc.proj, Fused::kMqaRows, Fused::kMqaK,
                           Fused::kMqaV, Fused::kMqaIdxK, m.k, m.v, m.idx, p0,
                           rows, b.idx_k_norm, b.idx_k_norm_b, xa, kLdE,
                           b.idx_q_norm, b.idx_q_norm_b, xq ? sc.xq : nullptr,
-                          config_.ln_eps);
+                          config_.ln_eps, k_codec, v_codec);
     return;
   }
   if (xq)
     hipk::LayerNorm(st, xa, kLdE, b.idx_q_norm, b.idx_q_norm_b, sc.xq, kLdE,
                     C::kEmbd, rows, config_.ln_eps);
-  hipk::StoreF16Rows(st, sc.proj + Fused::kMqaK, Fused::kMqaRows, m.k,
-                     C::kHeadDim, p0, rows);
-  hipk::StoreF16Rows(st, sc.proj + Fused::kMqaV, Fused::kMqaRows, m.v,
-                     C::kHeadDim, p0, rows);
+  hipk::StoreKvRows(st, sc.proj + Fused::kMqaK, Fused::kMqaRows, m.k,
+                    C::kHeadDim, p0, rows, k_codec);
+  hipk::StoreKvRows(st, sc.proj + Fused::kMqaV, Fused::kMqaRows, m.v,
+                    C::kHeadDim, p0, rows, v_codec);
   hipk::LayerNorm(st, sc.proj + Fused::kMqaIdxK, Fused::kMqaRows, b.idx_k_norm,
                   b.idx_k_norm_b, sc.idxk, C::kIdxDim, C::kIdxDim, rows,
                   config_.ln_eps);
@@ -2022,15 +2077,18 @@ void Engine::MqaMixer(const DeviceBlock& b, Session::Mqa& m, Scratch& sc,
     Check(hipStreamWaitEvent(side_, fork_ev_, 0), "experts fork");
     RunExperts(b, sc, rows, add_later, il, lora);
   }
+  const auto k_codec = il < 0 ? kv_codec_.mtp_k : kv_codec_.k;
+  const auto v_codec = il < 0 ? kv_codec_.mtp_v : kv_codec_.v;
   if (sc.prefill)
     hipk::AttentionPrefill(st, sc.proj, Fused::kMqaRows, m.k, m.v, p0, rows,
                            sparse ? sc.sel : nullptr,
                            sparse ? sc.count : nullptr, C::kIdxTopK, sc.o,
-                           kAttentionPrecision, kLdQ);
+                           kAttentionPrecision, kLdQ, k_codec, v_codec);
   else
     hipk::Attention(st, sc.proj, Fused::kMqaRows, m.k, m.v, p0, rows,
                     sparse ? sc.sel : nullptr, sparse ? sc.count : nullptr,
-                    C::kIdxTopK, sc.o, kLdQ, sc.score, sc.tree_mode, waits_);
+                    C::kIdxTopK, sc.o, kLdQ, sc.score, sc.tree_mode, waits_,
+                    k_codec, v_codec);
   Mm(sc, b.mqa_out, sc.o, kLdQ, sc.upd, kLdU, rows, hipk::Epilogue::kStore);
   ApplyLora(sc, lora, BlockSite(il, LoraSlot::kMixerOut), sc.o, false, kLdQ,
             sc.upd, kLdU, rows, st);
@@ -2085,10 +2143,13 @@ void Engine::BatchMixer(const DeviceBlock& b, int il, Scratch& sc, int rows,
     caches.lane[caches.n++] = {m.k, m.v, m.idx, static_cast<int>(L.pos0),
                                L.row0};
   }
+  const auto k_codec = il < 0 ? kv_codec_.mtp_k : kv_codec_.k;
+  const auto v_codec = il < 0 ? kv_codec_.mtp_v : kv_codec_.v;
   hipk::MqaProjEpilogueLanes(
       st, sc.proj, Fused::kMqaRows, Fused::kMqaK, Fused::kMqaV, Fused::kMqaIdxK,
       caches, rows, b.idx_k_norm, b.idx_k_norm_b, sc.xa, kLdE, b.idx_q_norm,
-      b.idx_q_norm_b, any_sparse ? sc.xq : nullptr, config_.ln_eps);
+      b.idx_q_norm_b, any_sparse ? sc.xq : nullptr, config_.ln_eps, k_codec,
+      v_codec);
   if (any_sparse) {
     Mm(sc, b.idx_q_b, sc.xq, C::kEmbd, sc.iq, C::kIdxDim * C::kIdxHeads, rows,
        hipk::Epilogue::kStore);
@@ -2204,20 +2265,20 @@ void Engine::BatchMixer(const DeviceBlock& b, int il, Scratch& sc, int rows,
   }
   // Every lane's attention in one launch when each lane's own call would
   // run AttentionSplitCombine; else lane by lane.
-  if (!hipk::AttentionSplitCombineLanes(st, sc.proj, Fused::kMqaRows, attn,
-                                        sc.sel, sc.count, C::kIdxTopK, sc.o,
-                                        kLdQ, sc.score, waits_)) {
+  if (!hipk::AttentionSplitCombineLanes(
+          st, sc.proj, Fused::kMqaRows, attn, sc.sel, sc.count, C::kIdxTopK,
+          sc.o, kLdQ, sc.score, waits_, k_codec, v_codec)) {
     for (int l = 0; l < sc.nlanes; ++l) {
       const Lane& L = sc.lanes[l];
       Session::Mqa& m = lane_mqa(L);
       const int p0 = static_cast<int>(L.pos0);
       const bool sparse =
           L.pos0 + static_cast<std::size_t>(L.rows) > C::kIdxTopK;
-      hipk::Attention(st, row(sc.proj, L.row0, Fused::kMqaRows),
-                      Fused::kMqaRows, m.k, m.v, p0, L.rows,
-                      sparse ? row(sc.sel, L.row0, C::kIdxTopK) : nullptr,
-                      sparse ? sc.count + L.row0 : nullptr, C::kIdxTopK,
-                      row(sc.o, L.row0, kLdQ), kLdQ, sc.score, 0, waits_);
+      hipk::Attention(
+          st, row(sc.proj, L.row0, Fused::kMqaRows), Fused::kMqaRows, m.k, m.v,
+          p0, L.rows, sparse ? row(sc.sel, L.row0, C::kIdxTopK) : nullptr,
+          sparse ? sc.count + L.row0 : nullptr, C::kIdxTopK,
+          row(sc.o, L.row0, kLdQ), kLdQ, sc.score, 0, waits_, k_codec, v_codec);
     }
   }
   Mm(sc, b.mqa_out, sc.o, kLdQ, sc.upd, kLdU, rows, hipk::Epilogue::kStore);
@@ -2669,6 +2730,7 @@ void Engine::Block(Session& s, Scratch& sc, int il, int rows,
                  moe ? b.hc_moe_read : nullptr, b.pre_exp_norm, sc.xs, eps,
                  kLdE, xa_f16(il));
   sc.hc_read_ready = false;
+  sc.hc_xa_f16 = false;
   // The routed experts read xs, made with the block's reads, not the mixer's
   // output: they run on side_ beside the mixer and the shared expert (MoeFfn
   // joins them).
@@ -2691,10 +2753,12 @@ void Engine::Block(Session& s, Scratch& sc, int il, int rows,
     }
     const DeviceBlock& nb = blocks_[il + 1];
     const bool nmoe = nb.kind.ffn == Ffn::kMoe;
+    const bool next_xa_f16 = xa_f16(il + 1);
     hipk::HcWriteRead(st, sc.streams, rows, mix, w, sc.upd, nb.hc_attn_read,
                       nb.attn_norm, sc.xa, nmoe ? nb.hc_moe_read : nullptr,
-                      nb.pre_exp_norm, sc.xs, eps, kLdE, kLdU, xa_f16(il + 1));
+                      nb.pre_exp_norm, sc.xs, eps, kLdE, kLdU, next_xa_f16);
     sc.hc_read_ready = true;
+    sc.hc_xa_f16 = next_xa_f16;
   };
   // Shortcut MoE: the router reads the streams the mixer reads, not its
   // output, so a streamed block routes first and its experts are read from
@@ -2994,14 +3058,16 @@ void Engine::Block(Session& s, Scratch& sc, int il, int rows,
   }
   const DeviceBlock& nb = blocks_[il + 1];
   const bool nmoe = nb.kind.ffn == Ffn::kMoe;
+  const bool next_xa_f16 = xa_f16(il + 1);
   hipk::HcWrite2Read(st, sc.streams, rows, b.hc_attn_mix, b.hc_attn_write,
                      sc.upd2, b.hc_ffn_mix, b.hc_ffn_write, sc.upd,
                      nb.hc_attn_read, nb.attn_norm, sc.xa,
                      nmoe ? nb.hc_moe_read : nullptr, nb.pre_exp_norm, sc.xs,
-                     eps, kLdE, kLdU, xa_f16(il + 1), sc.upd_add);
+                     eps, kLdE, kLdU, next_xa_f16, sc.upd_add);
   sc.upd_add = nullptr;
   std::swap(sc.upd, sc.upd2);
   sc.hc_read_ready = true;
+  sc.hc_xa_f16 = next_xa_f16;
 }
 
 void Engine::FinalRows(Scratch& sc, int rows, int logit_rows,
@@ -3185,6 +3251,18 @@ void Engine::Pass(Session& s, Scratch& sc, const std::int32_t* tokens_host,
   if (sc.prefill || sc.captures > 0)
     s.SettleRollback(false);
   sc.replay[0] = TakeReplay(s);
+  EngramGraft::Pending engram_pending;
+  if (engram_ && engram_->IsActive() && tok_bytes_fn_) {
+    std::vector<std::pair<std::size_t, std::size_t>> skip_ranges;
+    if (!s.input_rows_.empty()) {
+      skip_ranges.reserve(s.input_rows_.size());
+      for (const Session::InputRows& in : s.input_rows_)
+        skip_ranges.emplace_back(in.first, in.first + in.count);
+    }
+    engram_pending =
+        engram_->BeginAsync(s.history(), pos0, rows, tok_bytes_fn_,
+                            sc.tree_mode, skip_ranges, img_token_id_);
+  }
   hipk::EmbedQ8(stream_, token_embd_, sc.tokens, rows, sc.streams);
   if (s.lora_ != nullptr) {
     const std::uint32_t embed_site = LoraEmbeddingSite(config_.n_layers);
@@ -3194,6 +3272,7 @@ void Engine::Pass(Session& s, Scratch& sc, const std::int32_t* tokens_host,
   }
   ApplyInputRows(s, sc.streams, 3, pos0, rows);
   sc.hc_read_ready = false;
+  sc.hc_xa_f16 = false;
   sc.routed = false;
   sc.upd_add = nullptr;
   FinalRows(sc, rows, logit_rows, s.lora_.get());
@@ -3203,6 +3282,49 @@ void Engine::Pass(Session& s, Scratch& sc, const std::int32_t* tokens_host,
   const bool cancellable = yield != nullptr && yield->cancelled;
   for (int il = 0; il < n; ++il) {
     Block(s, sc, il, rows, pos0);
+    if (il == 0 && engram_pending.active) {
+      hipk::HcReadRefresh refresh;
+      const hipk::HcReadRefresh* refresh_ptr = nullptr;
+      if (sc.hc_read_ready && n > 1) {
+        const DeviceBlock& nb = blocks_[1];
+        const bool nmoe = nb.kind.ffn == Ffn::kMoe;
+        refresh.hc_attn_read = nb.hc_attn_read;
+        refresh.attn_norm = nb.attn_norm;
+        refresh.xa = sc.xa;
+        refresh.hc_moe_read = nmoe ? nb.hc_moe_read : nullptr;
+        refresh.pre_exp_norm = nb.pre_exp_norm;
+        refresh.xs = sc.xs;
+        refresh.rms_eps = config_.rms_eps;
+        refresh.ldo = kLdE;
+        refresh.xa_f16 = sc.hc_xa_f16;
+        refresh_ptr = &refresh;
+      }
+      if (engram_->ApplyAfterLayer0(stream_, sc.streams, rows, engram_pending,
+                                    refresh_ptr)) {
+        // When Block(0) already ran HcWriteRead, the gate kernel refreshes
+        // sc.xa/sc.xs in-place strictly for active rows (g > 0), keeping
+        // inactive rows (and SHUFFLED_HASH) bit-exact.
+        if (refresh_ptr == nullptr) {
+          sc.hc_read_ready = false;
+          sc.hc_xa_f16 = false;
+        }
+        // Schedule next prefill chunk warmup while GPU runs Layers 1..N.
+        // Gate strictly on sc.prefill so decode/verify passes interleaved
+        // during layered-prefill yields never corrupt prefill_lookahead_.
+        if (sc.prefill) {
+          const std::span<const std::int32_t> la =
+              !active_lookahead_.empty()
+                  ? active_lookahead_
+                  : std::span<const std::int32_t>(prefill_lookahead_);
+          if (!la.empty() && tok_bytes_fn_) {
+            engram_->ScheduleLookahead(s.history(), la, tok_bytes_fn_,
+                                       img_token_id_);
+            if (active_lookahead_.empty())
+              prefill_lookahead_.clear();
+          }
+        }
+      }
+    }
     if (cancellable) {
       // Launches stay one block ahead of the device, so a cancellation
       // stops the pass within about two blocks; the arithmetic is unchanged.
@@ -3333,12 +3455,19 @@ void Engine::Prefill(Session& s, std::span<const std::int32_t> tokens,
         wanted = PromptPassRows(wanted);
       const int rows = static_cast<int>(PrefillPassRows(wanted));
       const bool last = done + rows == tokens.size();
+      active_lookahead_ =
+          last ? std::span<const std::int32_t>{}
+               : tokens.subspan(done + rows, std::min<std::size_t>(
+                                                 tokens.size() - (done + rows),
+                                                 kNarrowPassRows));
       Pass(s, PrefillScratch(rows), tokens.data() + done, rows,
            last && logits ? 1 : 0, s.logits_, yield, true);
+      active_lookahead_ = {};
       done += rows;
     }
     FinishPrefill("prefill");
   } catch (...) {
+    active_lookahead_ = {};
     Settle();
     ReleasePrefillScratch();
     throw;
@@ -3517,6 +3646,10 @@ bool Engine::PreparePassRows(std::size_t rows) {
 }
 
 void Engine::ReleasePrefillScratch() noexcept {
+  if (engram_) {
+    engram_->CancelLookahead();
+    engram_->ReleaseWideCap(stream_);
+  }
   if (prefill_arena_ && prefill_arena_->transient_mapped())
     prefill_arena_->ReleaseTransient();
   if (!store_held_)
@@ -3682,6 +3815,23 @@ void Engine::LanesPass(std::span<const Lane> lanes,
     lora_submission.emplace(*lanes[0].s->lora_, stream_);
   }
   try {
+    // Launch Engram lookups for all lanes before EmbedQ8 + Block(0) for
+    // overlap.
+    std::vector<EngramGraft::Pending> lane_engram;
+    if (engram_ && engram_->IsActive() && tok_bytes_fn_) {
+      lane_engram.reserve(lanes.size());
+      for (const Lane& L : lanes) {
+        std::vector<std::pair<std::size_t, std::size_t>> skip_ranges;
+        if (!L.s->input_rows_.empty()) {
+          skip_ranges.reserve(L.s->input_rows_.size());
+          for (const Session::InputRows& in : L.s->input_rows_)
+            skip_ranges.emplace_back(in.first, in.first + in.count);
+        }
+        lane_engram.push_back(engram_->BeginAsync(L.s->history(), L.pos0,
+                                                  L.rows, tok_bytes_fn_, 0,
+                                                  skip_ranges, img_token_id_));
+      }
+    }
     sc.CopyTokens(stream_, tokens.data(), rows);
     hipk::EmbedQ8(stream_, token_embd_, sc.tokens, rows, sc.streams);
     if (const auto* lane_plan = lanes[0].s->lora_.get(); lane_plan) {
@@ -3691,10 +3841,49 @@ void Engine::LanesPass(std::span<const Lane> lanes,
                            C::kStreams * C::kEmbd, C::kStreams, rows, stream_);
     }
     sc.hc_read_ready = false;
+    sc.hc_xa_f16 = false;
     sc.routed = false;
     sc.upd_add = nullptr;
-    for (int il = 0; il < static_cast<int>(blocks_.size()); ++il)
+    for (int il = 0; il < static_cast<int>(blocks_.size()); ++il) {
       Block(*lanes[0].s, sc, il, rows, 0);
+      if (il == 0 && !lane_engram.empty()) {
+        const bool can_refresh = sc.hc_read_ready && blocks_.size() > 1;
+        bool any_mod = false;
+        for (std::size_t li = 0; li < lanes.size(); ++li) {
+          const Lane& L = lanes[li];
+          hipk::HcReadRefresh refresh;
+          const hipk::HcReadRefresh* refresh_ptr = nullptr;
+          if (can_refresh) {
+            const DeviceBlock& nb = blocks_[1];
+            const bool nmoe = nb.kind.ffn == Ffn::kMoe;
+            const std::size_t xa_off = static_cast<std::size_t>(L.row0) * kLdE;
+            refresh.hc_attn_read = nb.hc_attn_read;
+            refresh.attn_norm = nb.attn_norm;
+            refresh.xa =
+                sc.hc_xa_f16
+                    ? reinterpret_cast<float*>(
+                          reinterpret_cast<std::uint16_t*>(sc.xa) + xa_off)
+                    : sc.xa + xa_off;
+            refresh.hc_moe_read = nmoe ? nb.hc_moe_read : nullptr;
+            refresh.pre_exp_norm = nb.pre_exp_norm;
+            refresh.xs = sc.xs + static_cast<std::size_t>(L.row0) * kLdE;
+            refresh.rms_eps = config_.rms_eps;
+            refresh.ldo = kLdE;
+            refresh.xa_f16 = sc.hc_xa_f16;
+            refresh_ptr = &refresh;
+          }
+          any_mod |= engram_->ApplyAfterLayer0(
+              stream_,
+              sc.streams + static_cast<std::size_t>(L.row0) * Config::kStreams *
+                               Config::kEmbd,
+              L.rows, lane_engram[li], refresh_ptr);
+        }
+        if (any_mod && !can_refresh) {
+          sc.hc_read_ready = false;
+          sc.hc_xa_f16 = false;
+        }
+      }
+    }
     hipk::HcRead(stream_, sc.streams, rows, hc_head_read_, output_norm_, sc.xh,
                  nullptr, nullptr, nullptr, config_.rms_eps);
     const HeadCheck check =
@@ -3810,7 +3999,8 @@ void Engine::LanesFollow(std::span<const Lane> lanes, std::span<const int> keep,
     hipk::MqaProjEpilogueLanes(
         st, sc.proj, Fused::kMqaRows, Fused::kMqaK, Fused::kMqaV,
         Fused::kMqaIdxK, caches, n, b.idx_k_norm, b.idx_k_norm_b, sc.xa, kLdE,
-        b.idx_q_norm, b.idx_q_norm_b, nullptr, config_.ln_eps);
+        b.idx_q_norm, b.idx_q_norm_b, nullptr, config_.ln_eps, kv_codec_.mtp_k,
+        kv_codec_.mtp_v);
   }
   hipk::CopyRegions(st, hout);
 }
@@ -4092,18 +4282,24 @@ void Engine::AcceptTree(Session& s, int accept_row) {
   const std::size_t src_pos = verify_pos0_ + 3;
   const std::size_t dst_pos = verify_pos0_ + static_cast<std::size_t>(dst_slot);
   hipk::CopyList list;
+  const std::size_t k_row_bytes = KvRowBytes(kv_codec_.k);
+  const std::size_t v_row_bytes = KvRowBytes(kv_codec_.v);
   for (std::size_t il = 0; il < blocks_.size(); ++il) {
     if (blocks_[il].kind.mixer != Mixer::kMqa)
       continue;
     Session::Mqa& m = s.mqa[il];
+    auto* k_bytes = static_cast<std::byte*>(m.k);
+    auto* v_bytes = static_cast<std::byte*>(m.v);
     list.src[list.n] =
-        reinterpret_cast<const float*>(m.k + src_pos * C::kHeadDim);
-    list.dst[list.n] = reinterpret_cast<float*>(m.k + dst_pos * C::kHeadDim);
-    list.floats[list.n++] = static_cast<unsigned>(C::kHeadDim / 2);
+        reinterpret_cast<const float*>(k_bytes + src_pos * k_row_bytes);
+    list.dst[list.n] =
+        reinterpret_cast<float*>(k_bytes + dst_pos * k_row_bytes);
+    list.floats[list.n++] = static_cast<unsigned>(k_row_bytes / sizeof(float));
     list.src[list.n] =
-        reinterpret_cast<const float*>(m.v + src_pos * C::kHeadDim);
-    list.dst[list.n] = reinterpret_cast<float*>(m.v + dst_pos * C::kHeadDim);
-    list.floats[list.n++] = static_cast<unsigned>(C::kHeadDim / 2);
+        reinterpret_cast<const float*>(v_bytes + src_pos * v_row_bytes);
+    list.dst[list.n] =
+        reinterpret_cast<float*>(v_bytes + dst_pos * v_row_bytes);
+    list.floats[list.n++] = static_cast<unsigned>(v_row_bytes / sizeof(float));
     list.src[list.n] =
         reinterpret_cast<const float*>(m.idx + src_pos * C::kIdxDim);
     list.dst[list.n] = reinterpret_cast<float*>(m.idx + dst_pos * C::kIdxDim);

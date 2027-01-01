@@ -248,6 +248,14 @@ set_tests_properties(qwen4exp.attention_ops PROPERTIES
   LABELS "qwen4exp;families;qwen;hip;gpu;rdna35;qwen4exp-kernels")
 add_dependencies(qwen4exp_tests qwen4exp_attention_ops_test)
 
+add_executable(qwen4exp_kv_codec_ops_test kv_codec_ops_test.cpp)
+target_include_directories(qwen4exp_kv_codec_ops_test PRIVATE ${PROJECT_SOURCE_DIR})
+target_link_libraries(qwen4exp_kv_codec_ops_test PRIVATE qwen4exp_test_hip gufo_qwen_qwen4exp_engine_host)
+add_test(NAME qwen4exp.kv_codec_ops COMMAND qwen4exp_kv_codec_ops_test)
+set_tests_properties(qwen4exp.kv_codec_ops PROPERTIES
+  LABELS "qwen4exp;families;qwen;hip;gpu;rdna35;qwen4exp-kernels")
+add_dependencies(qwen4exp_tests qwen4exp_kv_codec_ops_test)
+
 add_executable(qwen4exp_moe_epilogue_ops_test moe_epilogue_ops_test.cpp)
 target_include_directories(qwen4exp_moe_epilogue_ops_test PRIVATE ${PROJECT_SOURCE_DIR})
 target_link_libraries(qwen4exp_moe_epilogue_ops_test PRIVATE qwen4exp_test_hip)
