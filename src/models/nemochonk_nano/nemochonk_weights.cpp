@@ -42,9 +42,6 @@ public:
       return Fail(name + " has an unexpected shape");
     if (!t->sized || t->data == nullptr)
       return Fail(name + " has no data");
-    if (bf16_as_f32 &&
-        t->size_bytes < t->ElementCount() * sizeof(std::uint16_t))
-      return Fail(name + " is smaller than its shape");
     return t;
   }
 

@@ -289,20 +289,11 @@ public:
       return nullptr;
     if (t->type == core::GgmlType::kBF16) {
       const std::size_t n = t->ElementCount();
-      const std::size_t bytes = n * sizeof(float);
-      void* dev = Take(bytes);
-      std::vector<float> tmp(n);
-      const auto* src = static_cast<const std::uint8_t*>(t->data);
-      for (std::size_t i = 0; i < n; ++i) {
-        const std::uint32_t bits =
-            (static_cast<std::uint32_t>(src[2 * i]) << 16) |
-            (static_cast<std::uint32_t>(src[2 * i + 1]) << 24);
-        std::memcpy(&tmp[i], &bits, sizeof(float));
-      }
-      Flush();
-      Check(hipMemcpy(dev, tmp.data(), bytes, hipMemcpyHostToDevice),
-            "BF16->F32 upload");
-      return static_cast<const float*>(dev);
+      auto* dev = static_cast<float*>(Take(n * sizeof(float)));
+      Stage(t, [=, this](const void* raw) {
+        hipk::Bf16ToF32(s_, static_cast<const std::uint16_t*>(raw), dev, n);
+      });
+      return dev;
     }
     void* dev = Take(t->size_bytes);
     Queue(t->data, t->size_bytes, dev);
