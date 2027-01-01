@@ -266,7 +266,7 @@ void BoundedWaitAndQosPolicy() {
   constexpr int kTimeout = 8;
   constexpr int kRunning = 3;
   const auto is_pending = [](int st) {
-    return st == kRunning || st == kSubmitted || st == kTimeout;
+    return st == kRunning || st == kSubmitted;
   };
 
   // Completes on second bounded slice (after ERT_CMD_STATE_SUBMITTED) -> clean.
@@ -459,6 +459,28 @@ void BoundedWaitAndQosPolicy() {
     }
     Expect(threw && stuck,
            "exception during bounded wait must mark stuck=true");
+  }
+
+  // Driver-final TDR (ERT_CMD_STATE_TIMEOUT from both wait_slice and
+  // poll_state) returns promptly at driver timeout with stuck=false instead of
+  // spinning to the full ceiling and leaking a finished run (B1 regression).
+  {
+    FakeClock::Reset();
+    int slices = 0;
+    bool stuck = true;
+    const int st = npu::WaitBoundedRun<FakeClock>(
+        std::chrono::milliseconds(10000), kTimeout,
+        [&](std::chrono::milliseconds s) {
+          ++slices;
+          FakeClock::Advance(s);
+          return kTimeout;
+        },
+        [&]() { return slices >= 2 ? kTimeout : kRunning; }, is_pending, &stuck,
+        std::chrono::milliseconds(1000));
+    Expect(st == kTimeout && !stuck && slices == 2 &&
+               FakeClock::now() ==
+                   FakeClock::time_point{std::chrono::milliseconds(2000)},
+           "driver-final TDR timeout must return promptly with stuck=false");
   }
 
   // Exception during final poll_state() -> marks stuck=true before rethrowing.

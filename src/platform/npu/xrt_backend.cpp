@@ -99,8 +99,7 @@ bool IsPendingState(int state) noexcept {
   return state == static_cast<int>(ERT_CMD_STATE_NEW) ||
          state == static_cast<int>(ERT_CMD_STATE_QUEUED) ||
          state == static_cast<int>(ERT_CMD_STATE_RUNNING) ||
-         state == static_cast<int>(ERT_CMD_STATE_SUBMITTED) ||
-         state == static_cast<int>(ERT_CMD_STATE_TIMEOUT);
+         state == static_cast<int>(ERT_CMD_STATE_SUBMITTED);
 }
 
 int WaitBounded(Run& r) {
@@ -302,8 +301,8 @@ void RunClose(void* run, int waited) {
   if (owned->stuck) {
     // Never destroy an active/stuck xrt::run handle after a quiesce timeout,
     // which can trigger ERT_ABORT or hang/abort inside XRT's destructor.
-    // Leaking Run retains Device (not Program/Buffer handles); best-effort
-    // trade-off over hanging indefinitely in run.wait().
+    // Leaking Run retains its xrt::run (plus kernel/hw_context/device refs);
+    // best-effort trade-off over aborting or hanging indefinitely on close.
     std::fprintf(
         stderr,
         "[gufo::npu] NPU run did not quiesce before close; leaking handle to "

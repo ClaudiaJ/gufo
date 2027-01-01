@@ -116,6 +116,13 @@ int WaitBoundedRun(std::chrono::milliseconds timeout, int timeout_state,
           std::clamp(remaining, std::chrono::milliseconds(1), clamped_slice);
       try {
         state = wait_slice(slice);
+        if (state == timeout_state) {
+          // xrt::run::wait(slice) returns timeout_state both when the slice
+          // expires (command still pending) and when the driver finishes the
+          // command via TDR (final ERT_CMD_STATE_TIMEOUT). Query poll_state()
+          // so a driver-final timeout returns promptly with stuck=false.
+          RetryInterrupted([&] { state = poll_state(); });
+        }
         if (!is_pending(state))
           return state;
       } catch (const std::exception& e) {
