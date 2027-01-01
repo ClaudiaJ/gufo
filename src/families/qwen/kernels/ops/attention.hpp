@@ -158,8 +158,8 @@ void LaunchBatchedFusedQKNormRoPEKvWrite(
 /// must be a multiple of 32 below batch_size. Skipped output/LSE rows are
 /// untouched, and retained rows use the full call's original arithmetic.
 /// When `key_end` is non-zero (`skip_kv_write` must be true and `key_begin <
-/// key_end <= max_context`), keys are bounded to [`key_begin`, `key_end`) so
-/// every query in `batch_size` attends to the shared prefix once.
+/// key_end <= min(start_pos, max_context)`), keys are bounded to [`key_begin`,
+/// `key_end`) so every query in `batch_size` attends to the shared prefix once.
 /// Returns false when the shape is unsupported, so the caller can fall back.
 [[nodiscard]] bool LaunchQwenWmmaAttention(
     const float* q, const float* k, const float* v, const float* gate,
@@ -173,10 +173,10 @@ void LaunchBatchedFusedQKNormRoPEKvWrite(
     std::span<float> packed_v_workspace = {}, std::size_t first_query = 0,
     std::uint32_t key_end = 0);
 
-/// Merges split prefix and suffix attention outputs via exact online log-sum-exp
-/// combination and applies the optional sigmoid output gate. `o_prefix` and
-/// `o_suffix` are [rows, num_heads, head_dim]; `lse_prefix` is [num_heads,
-/// lse_prefix_stride] read at column `lse_prefix_row_offset + row`;
+/// Merges split prefix and suffix attention outputs via exact online
+/// log-sum-exp combination and applies the optional sigmoid output gate.
+/// `o_prefix` and `o_suffix` are [rows, num_heads, head_dim]; `lse_prefix` is
+/// [num_heads, lse_prefix_stride] read at column `lse_prefix_row_offset + row`;
 /// `lse_suffix` is [num_heads, rows]. `out` may alias `o_suffix`.
 void LaunchMergePrefixSuffixAttention(
     const float* o_prefix, const float* lse_prefix,

@@ -79,39 +79,58 @@ std::vector<float> QwenGpuExecutor::ForwardSharedPrefixSuffixHidden(
     std::uint32_t pin_len,
     std::span<const std::span<const tokenization::TokenId>> suffixes) {
   CheckReset();
+  CheckPrefillCancellation();
+  if (continuation_hooks_ != nullptr) {
+    throw std::logic_error(
+        "ForwardSharedPrefixSuffixHidden cannot run while continuation hooks "
+        "are active");
+  }
   if (!arena_.HasSavedState() || arena_.SavedContext() != pin_len) {
     throw std::invalid_argument(
         "ForwardSharedPrefixSuffixHidden requires SaveState(pin_len) matching "
         "pin_len");
   }
+  if (vision_input_.layout().PrefixLength() > pin_len) {
+    throw std::invalid_argument(
+        "ForwardSharedPrefixSuffixHidden does not support vision tokens "
+        "extending past pin_len");
+  }
   if (suffixes.empty()) {
     return {};
   }
 
-  std::vector<tokenization::TokenId> packed_tokens;
-  std::vector<SharedPrefixSegment> segments;
-  segments.reserve(suffixes.size());
+  const std::size_t max_batch = arena_.GetMaxBatch();
+  const std::size_t max_context = arena_.GetMaxContext();
+  std::size_t total_tokens = 0;
   std::size_t max_suffix_len = 0;
   for (const auto suffix : suffixes) {
     if (suffix.empty()) {
       throw std::invalid_argument(
           "ForwardSharedPrefixSuffixHidden requires non-empty suffixes");
     }
-    segments.push_back(
-        {.row_offset = packed_tokens.size(), .length = suffix.size()});
+    if (suffix.size() > max_batch - total_tokens) {
+      throw std::invalid_argument(
+          "ForwardSharedPrefixSuffixHidden total suffix tokens exceed GPU "
+          "batch capacity");
+    }
+    total_tokens += suffix.size();
     max_suffix_len = std::max(max_suffix_len, suffix.size());
-    packed_tokens.insert(packed_tokens.end(), suffix.begin(), suffix.end());
   }
-  if (packed_tokens.size() > arena_.GetMaxBatch()) {
-    throw std::invalid_argument(
-        "ForwardSharedPrefixSuffixHidden total suffix tokens exceed GPU batch "
-        "capacity");
-  }
-  if (static_cast<std::size_t>(pin_len) + max_suffix_len >
-      arena_.GetMaxContext()) {
+  if (static_cast<std::size_t>(pin_len) > max_context ||
+      max_suffix_len > max_context - static_cast<std::size_t>(pin_len)) {
     throw std::invalid_argument(
         "ForwardSharedPrefixSuffixHidden pin_len + max_suffix_len exceeds "
         "context length");
+  }
+
+  std::vector<tokenization::TokenId> packed_tokens;
+  packed_tokens.reserve(total_tokens);
+  std::vector<SharedPrefixSegment> segments;
+  segments.reserve(suffixes.size());
+  for (const auto suffix : suffixes) {
+    segments.push_back(
+        {.row_offset = packed_tokens.size(), .length = suffix.size()});
+    packed_tokens.insert(packed_tokens.end(), suffix.begin(), suffix.end());
   }
 
   arena_.RestoreState();
@@ -122,7 +141,9 @@ std::vector<float> QwenGpuExecutor::ForwardSharedPrefixSuffixHidden(
       if (!completed && arena.stream != nullptr) {
         (void)hipStreamSynchronize(arena.stream);
       }
-      arena.RestoreState();
+      if (arena.HasSavedState()) {
+        arena.RestoreState();
+      }
     }
   } restore_guard{arena_};
 
@@ -185,7 +206,8 @@ tokenization::TokenId QwenGpuExecutor::ForwardPromptChunkImpl(
   auto scratch = arena_.GetScratchView(batch_size);
   const auto attention_workspace =
       arena_.GetScratchView(arena_.GetMaxBatch()).ffn;
-  const bool capture_hidden_active = !is_shared_prefix && capture_prompt_hidden_;
+  const bool capture_hidden_active =
+      !is_shared_prefix && capture_prompt_hidden_;
   const std::size_t target_layer_count = arena_.GetTargetLayerCapture().size();
   const std::size_t prompt_capture_offset = h_prompt_hidden_.Size();
   if (capture_hidden_active && target_layer_count > 0) {
@@ -581,8 +603,8 @@ tokenization::TokenId QwenGpuExecutor::ForwardPromptChunkImpl(
         }
       } else {
         // QK-Norm + RoPE + KV-cache write fused into one kernel
-        // (opt-c010-qk-rope-kv). The unfused chain stays wired behind the policy
-        // toggle as the independent reference.
+        // (opt-c010-qk-rope-kv). The unfused chain stays wired behind the
+        // policy toggle as the independent reference.
         const bool fused_qknorm_rope_kv =
             route_plan.fuse_qk_norm_rope_kv &&
             detail::IsFusedQkNormSupported(config.head_dim);
@@ -615,10 +637,11 @@ tokenization::TokenId QwenGpuExecutor::ForwardPromptChunkImpl(
                 config.head_dim, eps, arena_.stream);
           }
 
-          LaunchBatchedRoPE(
-              arena_.d_q, arena_.d_k, batch_size, config.num_attention_heads,
-              config.num_key_value_heads, config.head_dim, config.rotary_dim,
-              start_pos, config.rope_theta, arena_.stream, vision_input_.rope());
+          LaunchBatchedRoPE(arena_.d_q, arena_.d_k, batch_size,
+                            config.num_attention_heads,
+                            config.num_key_value_heads, config.head_dim,
+                            config.rotary_dim, start_pos, config.rope_theta,
+                            arena_.stream, vision_input_.rope());
         }
 
         const std::size_t visible_context =
@@ -639,7 +662,8 @@ tokenization::TokenId QwenGpuExecutor::ForwardPromptChunkImpl(
             arena_.d_kv_cache, OffsetIfPresent(arena_.d_kv_cache, total_k),
             arena_.d_attention_kv_f16,
             OffsetIfPresent(
-                static_cast<std::uint16_t*>(arena_.d_attention_kv_f16), total_k),
+                static_cast<std::uint16_t*>(arena_.d_attention_kv_f16),
+                total_k),
             arena_.d_ssm_out, attn_layer_idx, start_pos, batch_size,
             arena_.GetMaxContext(), config.num_attention_heads,
             config.num_key_value_heads, config.head_dim, arena_.stream,
@@ -790,8 +814,8 @@ tokenization::TokenId QwenGpuExecutor::ForwardPromptChunkImpl(
             LaunchBatchedSSMConvRecurrenceRowSplit(
                 arena_.d_ssm_qkv + qkv_off,
                 static_cast<const float*>(layer.ssm_conv1d.data),
-                recurrent_state, arena_.d_conv_out,
-                arena_.d_alpha_buf + ab_off, arena_.d_beta_buf + ab_off,
+                recurrent_state, arena_.d_conv_out, arena_.d_alpha_buf + ab_off,
+                arena_.d_beta_buf + ab_off,
                 static_cast<const float*>(layer.ssm_a.data),
                 static_cast<const float*>(layer.ssm_dt.data),
                 static_cast<const float*>(layer.ssm_norm.data),
@@ -805,8 +829,8 @@ tokenization::TokenId QwenGpuExecutor::ForwardPromptChunkImpl(
             LaunchBatchedSSMConvRecurrence(
                 arena_.d_ssm_qkv + qkv_off,
                 static_cast<const float*>(layer.ssm_conv1d.data),
-                recurrent_state, arena_.d_conv_out,
-                arena_.d_alpha_buf + ab_off, arena_.d_beta_buf + ab_off,
+                recurrent_state, arena_.d_conv_out, arena_.d_alpha_buf + ab_off,
+                arena_.d_beta_buf + ab_off,
                 static_cast<const float*>(layer.ssm_a.data),
                 static_cast<const float*>(layer.ssm_dt.data),
                 static_cast<const float*>(layer.ssm_norm.data),

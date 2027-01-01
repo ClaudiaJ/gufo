@@ -478,9 +478,8 @@ void RunHydragenCascadeCase(std::uint32_t pin_len,
             << " pin_len=" << pin_len << " suffixes=" << lens.size()
             << " total_batch=" << total_batch << "\n";
 
-  const std::uint32_t max_context =
-      std::max<std::uint32_t>(pin_len + static_cast<std::uint32_t>(max_len) + 16,
-                              64);
+  const std::uint32_t max_context = std::max<std::uint32_t>(
+      pin_len + static_cast<std::uint32_t>(max_len) + 16, 64);
   const std::size_t attention_size =
       static_cast<std::size_t>(num_heads) * kHeadDim;
   const std::size_t kv_size = static_cast<std::size_t>(kNumKvHeads) * kHeadDim;
@@ -520,12 +519,10 @@ void RunHydragenCascadeCase(std::uint32_t pin_len,
   HIP_CHECK(hipMalloc(&d_o_prefix, h_q.size() * sizeof(float)));
   HIP_CHECK(hipMalloc(&d_o_cascade, h_q.size() * sizeof(float)));
   HIP_CHECK(hipMalloc(&d_o_ref, h_q.size() * sizeof(float)));
-  HIP_CHECK(hipMalloc(&d_lse_prefix,
-                      static_cast<std::size_t>(num_heads) * total_batch *
-                          sizeof(float)));
-  HIP_CHECK(hipMalloc(&d_lse_suffix,
-                      static_cast<std::size_t>(num_heads) * max_len *
-                          sizeof(float)));
+  HIP_CHECK(hipMalloc(&d_lse_prefix, static_cast<std::size_t>(num_heads) *
+                                         total_batch * sizeof(float)));
+  HIP_CHECK(hipMalloc(&d_lse_suffix, static_cast<std::size_t>(num_heads) *
+                                         max_len * sizeof(float)));
   HIP_CHECK(hipMalloc(&d_cache_f16, h_cache_f16.size() * sizeof(__half)));
 
   HIP_CHECK(hipMemcpy(d_q, h_q.data(), h_q.size() * sizeof(float),
@@ -547,6 +544,31 @@ void RunHydragenCascadeCase(std::uint32_t pin_len,
           max_context, num_heads, kNumKvHeads, kHeadDim, nullptr, d_lse_prefix,
           0, /*skip_kv_write=*/false, {}, {}, 0, pin_len)) {
     std::cerr << "key_end with skip_kv_write=false must be rejected\n";
+    std::abort();
+  }
+  if (pin_len > 0 &&
+      gufo::hip::LaunchQwenWmmaAttention(
+          d_q, nullptr, nullptr, nullptr, nullptr, nullptr, d_cache_f16,
+          d_cache_f16 + total_kv, d_o_prefix, 0, pin_len - 1, total_batch,
+          max_context, num_heads, kNumKvHeads, kHeadDim, nullptr, d_lse_prefix,
+          0, /*skip_kv_write=*/true, {}, {}, 0, pin_len)) {
+    std::cerr << "key_end with start_pos < key_end must be rejected\n";
+    std::abort();
+  }
+  if (gufo::hip::LaunchQwenWmmaAttention(
+          d_q, nullptr, nullptr, nullptr, nullptr, nullptr, d_cache_f16,
+          d_cache_f16 + total_kv, d_o_prefix, 0, pin_len, total_batch,
+          max_context, num_heads, kNumKvHeads, kHeadDim, nullptr, d_lse_prefix,
+          pin_len, /*skip_kv_write=*/true, {}, {}, 0, pin_len)) {
+    std::cerr << "key_end with key_begin >= key_end must be rejected\n";
+    std::abort();
+  }
+  if (gufo::hip::LaunchQwenWmmaAttention(
+          d_q, nullptr, nullptr, nullptr, nullptr, nullptr, d_cache_f16,
+          d_cache_f16 + total_kv, d_o_prefix, 0, max_context + 1, total_batch,
+          max_context, num_heads, kNumKvHeads, kHeadDim, nullptr, d_lse_prefix,
+          0, /*skip_kv_write=*/true, {}, {}, 0, max_context + 1)) {
+    std::cerr << "key_end > max_context must be rejected\n";
     std::abort();
   }
 
@@ -616,6 +638,84 @@ void RunHydragenCascadeCase(std::uint32_t pin_len,
     std::abort();
   }
 
+  // Verify packed-head (kHeadMajor) and first_query != 0 prefix paths match
+  // the unpacked prefix pass byte-for-byte when total_batch >= 1024.
+  if (total_batch >= 1024) {
+    std::vector<float> prefix_ref(h_q.size());
+    std::vector<float> lse_prefix_ref(static_cast<std::size_t>(num_heads) *
+                                      total_batch);
+    HIP_CHECK(hipMemcpy(prefix_ref.data(), d_o_prefix,
+                        prefix_ref.size() * sizeof(float),
+                        hipMemcpyDeviceToHost));
+    HIP_CHECK(hipMemcpy(lse_prefix_ref.data(), d_lse_prefix,
+                        lse_prefix_ref.size() * sizeof(float),
+                        hipMemcpyDeviceToHost));
+
+    const std::size_t k_words = static_cast<std::size_t>(pin_len) * kv_size / 2;
+    const std::size_t v_words =
+        ((static_cast<std::size_t>(pin_len) + 15u) & ~std::size_t{15}) *
+        kv_size / 2;
+    float *d_pk = nullptr, *d_pv = nullptr;
+    HIP_CHECK(hipMalloc(&d_pk, k_words * sizeof(float)));
+    HIP_CHECK(hipMalloc(&d_pv, v_words * sizeof(float)));
+    HIP_CHECK(hipMemset(d_o_prefix, 0xA5, h_q.size() * sizeof(float)));
+    HIP_CHECK(
+        hipMemset(d_lse_prefix, 0xA5, lse_prefix_ref.size() * sizeof(float)));
+    if (!gufo::hip::LaunchQwenWmmaAttention(
+            d_q, nullptr, nullptr, nullptr, nullptr, nullptr, d_cache_f16,
+            d_cache_f16 + total_kv, d_o_prefix, 0, pin_len, total_batch,
+            max_context, num_heads, kNumKvHeads, kHeadDim, nullptr,
+            d_lse_prefix, 0, /*skip_kv_write=*/true, {d_pk, k_words},
+            {d_pv, v_words}, /*first_query=*/0, /*key_end=*/pin_len)) {
+      std::cerr << "packed-head shared prefix WMMA failed\n";
+      std::abort();
+    }
+    HIP_CHECK(hipDeviceSynchronize());
+    std::vector<float> packed_got(h_q.size());
+    std::vector<float> packed_lse(lse_prefix_ref.size());
+    HIP_CHECK(hipMemcpy(packed_got.data(), d_o_prefix,
+                        packed_got.size() * sizeof(float),
+                        hipMemcpyDeviceToHost));
+    HIP_CHECK(hipMemcpy(packed_lse.data(), d_lse_prefix,
+                        packed_lse.size() * sizeof(float),
+                        hipMemcpyDeviceToHost));
+    if (std::memcmp(packed_got.data(), prefix_ref.data(),
+                    prefix_ref.size() * sizeof(float)) != 0 ||
+        std::memcmp(packed_lse.data(), lse_prefix_ref.data(),
+                    lse_prefix_ref.size() * sizeof(float)) != 0) {
+      std::cerr << "packed-head prefix WMMA disagreed with canonical prefix\n";
+      std::abort();
+    }
+
+    const std::size_t first_query = (total_batch - 1) / 32 * 32;
+    HIP_CHECK(hipMemset(d_o_prefix, 0xA5, h_q.size() * sizeof(float)));
+    HIP_CHECK(
+        hipMemset(d_lse_prefix, 0xA5, lse_prefix_ref.size() * sizeof(float)));
+    if (!gufo::hip::LaunchQwenWmmaAttention(
+            d_q, nullptr, nullptr, nullptr, nullptr, nullptr, d_cache_f16,
+            d_cache_f16 + total_kv, d_o_prefix, 0, pin_len, total_batch,
+            max_context, num_heads, kNumKvHeads, kHeadDim, nullptr,
+            d_lse_prefix, 0, /*skip_kv_write=*/true, {d_pk, k_words},
+            {d_pv, v_words}, first_query, /*key_end=*/pin_len)) {
+      std::cerr << "packed-head first_query prefix WMMA failed\n";
+      std::abort();
+    }
+    HIP_CHECK(hipDeviceSynchronize());
+    HIP_CHECK(hipMemcpy(packed_got.data(), d_o_prefix,
+                        packed_got.size() * sizeof(float),
+                        hipMemcpyDeviceToHost));
+    const std::size_t first_elem = first_query * attention_size;
+    if (std::memcmp(packed_got.data() + first_elem,
+                    prefix_ref.data() + first_elem,
+                    (prefix_ref.size() - first_elem) * sizeof(float)) != 0) {
+      std::cerr << "first_query prefix WMMA disagreed on retained rows\n";
+      std::abort();
+    }
+    HIP_CHECK(hipFree(d_pk));
+    HIP_CHECK(hipFree(d_pv));
+    std::cout << "  prefix packed-head & first_query: byte-identical\n";
+  }
+
   for (float* p : {d_q, d_gate, d_k, d_v, d_o_prefix, d_o_cascade, d_o_ref,
                    d_lse_prefix, d_lse_suffix}) {
     HIP_CHECK(hipFree(p));
@@ -671,11 +771,13 @@ int main() {
   RunCase(8192, 1024, true, 17, 16);
 
   // Shared-prefix Hydragen cascade (both 16-head and 24-head, aligned and
-  // unaligned pin_len, including batch > max_context - pin_len).
+  // unaligned pin_len, including batch > max_context - pin_len and packed-head
+  // total_batch >= 1024).
   for (const std::uint32_t heads : {16U, 24U}) {
     RunHydragenCascadeCase(10, {17, 35, 1, 48}, heads);
     RunHydragenCascadeCase(256, {32, 40, 15, 64}, heads);
     RunHydragenCascadeCase(517, {29, 33, 41, 37, 25, 44}, heads);
+    RunHydragenCascadeCase(256, {260, 260, 260, 260}, heads);
   }
 
   std::cout << "Qwen WMMA prefill attention ops test passed on gfx1151.\n";

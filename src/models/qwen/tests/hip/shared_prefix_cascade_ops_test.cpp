@@ -106,21 +106,25 @@ DiffStats CompareVectors(std::span<const float> a, std::span<const float> b,
     const float* br = b.data() + (r * row_dim);
     double dot = 0.0, na = 0.0, nb = 0.0;
     for (std::size_t i = 0; i < row_dim; ++i) {
-      Require(std::isfinite(ar[i]) && std::isfinite(br[i]), "non-finite hidden");
-      st.max_abs = std::max(st.max_abs,
-                            std::fabs(static_cast<double>(ar[i] - br[i])));
+      Require(std::isfinite(ar[i]) && std::isfinite(br[i]),
+              "non-finite hidden");
+      st.max_abs =
+          std::max(st.max_abs, std::fabs(static_cast<double>(ar[i] - br[i])));
       mag = std::max(mag, std::fabs(static_cast<double>(br[i])));
       dot += static_cast<double>(ar[i]) * static_cast<double>(br[i]);
       na += static_cast<double>(ar[i]) * static_cast<double>(ar[i]);
       nb += static_cast<double>(br[i]) * static_cast<double>(br[i]);
     }
-    const double inv_a = 1.0 / std::sqrt(na / static_cast<double>(row_dim) + 1e-6);
-    const double inv_b = 1.0 / std::sqrt(nb / static_cast<double>(row_dim) + 1e-6);
+    const double inv_a =
+        1.0 / std::sqrt(na / static_cast<double>(row_dim) + 1e-6);
+    const double inv_b =
+        1.0 / std::sqrt(nb / static_cast<double>(row_dim) + 1e-6);
     for (std::size_t i = 0; i < row_dim; ++i) {
-      st.norm_max_abs = std::max(
-          st.norm_max_abs, std::fabs((ar[i] * inv_a) - (br[i] * inv_b)));
+      st.norm_max_abs = std::max(st.norm_max_abs,
+                                 std::fabs((ar[i] * inv_a) - (br[i] * inv_b)));
     }
-    const double cos_sim = (na > 0.0 && nb > 0.0) ? (dot / std::sqrt(na * nb)) : 1.0;
+    const double cos_sim =
+        (na > 0.0 && nb > 0.0) ? (dot / std::sqrt(na * nb)) : 1.0;
     st.min_cos = std::min(st.min_cos, cos_sim);
   }
   st.max_rel = mag > 0.0 ? (st.max_abs / mag) : st.max_abs;
@@ -155,9 +159,9 @@ int main(int argc, char** argv) {
     return 77;
   }
 
-  const int device_status = gufo::test::GateHipDevice(
-      gufo::test::HipDeviceRequirement::kOptional,
-      "Qwen shared-prefix cascade ops test");
+  const int device_status =
+      gufo::test::GateHipDevice(gufo::test::HipDeviceRequirement::kOptional,
+                                "Qwen shared-prefix cascade ops test");
   if (device_status != gufo::test::kHipTestSuccess) {
     return device_status;
   }
@@ -195,13 +199,31 @@ int main(int argc, char** argv) {
         [&] { (void)exec->ForwardSharedPrefixSuffixHidden(33, one_suffix); },
         "pin_len + 1 mismatch");
     const std::vector<TokenId> empty_tok;
-    const std::vector<std::span<const TokenId>> has_empty = {s_small, empty_tok};
+    const std::vector<std::span<const TokenId>> has_empty = {s_small,
+                                                             empty_tok};
     ExpectInvalidArg(
         [&] { (void)exec->ForwardSharedPrefixSuffixHidden(32, has_empty); },
         "empty suffix");
-    std::cout << "[PASS] Guard checks (no SaveState, pin_len+-1, empty suffix)\n";
+    const std::vector<std::span<const TokenId>> no_suffixes;
+    Require(exec->ForwardSharedPrefixSuffixHidden(32, no_suffixes).empty(),
+            "empty suffix span must return empty vector");
+    {
+      const std::size_t max_batch = exec->GetMaxPromptBatch();
+      const auto over_batch =
+          MakeDeterministicTokens(max_batch + 1, 0x223U, cfg.vocab_size);
+      const std::vector<std::span<const TokenId>> over_batch_spans = {
+          over_batch};
+      ExpectInvalidArg(
+          [&] {
+            (void)exec->ForwardSharedPrefixSuffixHidden(32, over_batch_spans);
+          },
+          "total tokens > max_batch");
+    }
+    std::cout << "[PASS] Guard checks (no SaveState, pin_len+-1, empty suffix, "
+                 "empty span, batch overflow)\n";
 
-    // 2. Correctness + pinned-state preservation check (Q=1 exact batch + Q=8 mixed).
+    // 2. Correctness + pinned-state preservation check (Q=1 exact batch + Q=8
+    // mixed).
     {
       const auto p256 = MakeDeterministicTokens(256, 0x333U, cfg.vocab_size);
       PrefillPrefix(*exec, p256);
@@ -212,14 +234,19 @@ int main(int argc, char** argv) {
       const auto q1_seq = RunSequential(*exec, 256, q1_spans, hidden);
       const auto q1_bat = exec->ForwardSharedPrefixSuffixHidden(256, q1_spans);
       const auto q1_st = CompareVectors(q1_bat, q1_seq, hidden);
-      std::cout << "[CHECK] P=256 Q=1 (same batch=35): max_abs=" << q1_st.max_abs
-                << " max_rel=" << q1_st.max_rel
+      std::cout << "[CHECK] P=256 Q=1 (same batch=35): max_abs="
+                << q1_st.max_abs << " max_rel=" << q1_st.max_rel
                 << " norm_max_abs=" << q1_st.norm_max_abs
                 << " min_cos=" << std::setprecision(7) << q1_st.min_cos << "\n";
+      Require(
+          q1_st.max_abs == 0.0,
+          "Q=1 shared-prefix path must be bit-exact vs sequential: max_abs=" +
+              std::to_string(q1_st.max_abs));
 
       std::vector<std::vector<TokenId>> suf_storage;
       std::vector<std::span<const TokenId>> suf_spans;
-      for (const std::size_t len : {17UL, 35UL, 44UL, 29UL, 61UL, 12UL, 38UL, 50UL}) {
+      for (const std::size_t len :
+           {17UL, 35UL, 44UL, 29UL, 61UL, 12UL, 38UL, 50UL}) {
         suf_storage.push_back(MakeDeterministicTokens(
             len, static_cast<std::uint32_t>(0x1000U + suf_storage.size() * 31U),
             cfg.vocab_size));
@@ -228,28 +255,53 @@ int main(int argc, char** argv) {
         suf_spans.emplace_back(v);
 
       const auto seq_before = RunSequential(*exec, 256, suf_spans, hidden);
-      const auto batched = exec->ForwardSharedPrefixSuffixHidden(256, suf_spans);
+      const auto batched =
+          exec->ForwardSharedPrefixSuffixHidden(256, suf_spans);
       const auto seq_after = RunSequential(*exec, 256, suf_spans, hidden);
 
       const auto preserve = CompareVectors(seq_after, seq_before, hidden);
-      Require(preserve.max_abs == 0.0,
-              "Pinned prefix state mutated! max_abs=" +
-                  std::to_string(preserve.max_abs));
+      Require(preserve.max_abs == 0.0, "Pinned prefix state mutated! max_abs=" +
+                                           std::to_string(preserve.max_abs));
 
       const auto parity = CompareVectors(batched, seq_before, hidden);
       std::cout << "[PASS] P=256 Q=8 mixed lengths: pinned_preserve_max_abs="
                 << preserve.max_abs << " parity max_abs=" << parity.max_abs
                 << " max_rel=" << parity.max_rel
                 << " norm_max_abs=" << parity.norm_max_abs
-                << " min_cos=" << std::setprecision(7) << parity.min_cos << "\n";
-      Require(parity.min_cos > 0.9999,
-              "Shared-prefix cosine similarity below 0.9999: cos=" +
-                  std::to_string(parity.min_cos));
+                << " min_cos=" << std::setprecision(7) << parity.min_cos
+                << "\n";
+      Require(parity.min_cos > 0.9999 && parity.norm_max_abs < 0.5 &&
+                  parity.max_rel < 0.05,
+              "Shared-prefix parity out of bounds: cos=" +
+                  std::to_string(parity.min_cos) +
+                  " norm_max_abs=" + std::to_string(parity.norm_max_abs) +
+                  " max_rel=" + std::to_string(parity.max_rel));
+
+      // Mid-layer cancellation must abort cleanly AND restore pinned state.
+      int cancel_polls = 0;
+      exec->SetCancellationCheck([&] { return ++cancel_polls >= 3; });
+      bool cancelled = false;
+      try {
+        (void)exec->ForwardSharedPrefixSuffixHidden(256, suf_spans);
+      } catch (const gufo::hip::QwenPrefillCancelled&) {
+        cancelled = true;
+      }
+      exec->SetCancellationCheck({});
+      Require(cancelled, "Expected QwenPrefillCancelled on mid-layer cancel");
+      const auto seq_post_cancel = RunSequential(*exec, 256, suf_spans, hidden);
+      const auto cancel_preserve =
+          CompareVectors(seq_post_cancel, seq_before, hidden);
+      Require(cancel_preserve.max_abs == 0.0,
+              "Pinned prefix state mutated after cancellation! max_abs=" +
+                  std::to_string(cancel_preserve.max_abs));
+      std::cout << "[PASS] Mid-layer cancellation restored pinned prefix state "
+                   "(max_abs=0)\n";
     }
 
     // 3. Alternating-leg wall-clock benchmark matrix across (P, Q).
     if (run_bench) {
-      std::cout << "\n=== Alternating-Leg Benchmark (L_s = 40 tok/question) ===\n";
+      std::cout
+          << "\n=== Alternating-Leg Benchmark (L_s = 40 tok/question) ===\n";
       std::cout << std::left << std::setw(8) << "P" << std::setw(6) << "Q"
                 << std::setw(12) << "seq_ms" << std::setw(12) << "batch_ms"
                 << std::setw(10) << "speedup" << std::setw(12) << "min_cos"

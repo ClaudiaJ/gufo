@@ -680,6 +680,12 @@ public:
   /// once across all suffixes via lse_out merge) whenever supported.
   /// Returns [suffixes.size() * hidden_size] final-layer hidden rows in request
   /// order and restores the pinned state on return or exception.
+  ///
+  /// Side effects & preconditions:
+  /// - Invalidates `CopyLastHidden()` (the shared hidden scratch is reused).
+  /// - Uses scratch KV rows `[pin_len, pin_len + max_suffix_len)`.
+  /// - Rejects active continuation hooks (`std::logic_error`) and vision
+  ///   prefixes extending past `pin_len` (`std::invalid_argument`).
   [[nodiscard]] std::vector<float> ForwardSharedPrefixSuffixHidden(
       std::uint32_t pin_len,
       std::span<const std::span<const tokenization::TokenId>> suffixes);
